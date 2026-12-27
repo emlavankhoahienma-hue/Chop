@@ -16,6 +16,17 @@ struct ExportProgressUpdate: Sendable {
     let resumedFromPhotoIndex: Int?
 }
 
+struct StageTimingBreakdown: Codable, Sendable, Equatable {
+    var decodeMs: Double = 0
+    var sceneCheckMs: Double = 0
+    var opticalFlowMs: Double = 0
+    var metalWarpMs: Double = 0
+    var encodeAppendMs: Double = 0
+    var audioMixMs: Double = 0
+    var stitchMs: Double = 0
+    var totalMs: Double = 0
+}
+
 struct ExportJobOutput: Sendable {
     let videoURL: URL
     let outputWidth: Int
@@ -24,6 +35,7 @@ struct ExportJobOutput: Sendable {
     let durationSeconds: Double
     let originalCreationDate: Date?
     let completedSegmentCount: Int
+    let stageTimings: StageTimingBreakdown
 }
 
 enum SegmentedExportError: LocalizedError, Sendable {
@@ -136,6 +148,8 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         var segmentCounter = completedSegmentNames.count
         let emaLock = OSAllocatedUnfairLock<Double?>(initialState: nil)
         let exportClock = ContinuousClock()
+        let exportStartInstant = exportClock.now
+        var accumulatedTimings = StageTimingBreakdown()
 
         let bgTaskFlag = OSAllocatedUnfairLock(initialState: UIBackgroundTaskIdentifier.invalid)
         let lifecycleToken = gate.addLifecycleObserver(
@@ -244,7 +258,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             }
 
             do {
-                let segmentFrames = try await encodeSegment(
+                let (segmentFrames, segTiming) = try await encodeSegment(
                     spec: spec,
                     plan: plan,
                     items: items,
@@ -284,6 +298,11 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                     },
                     clock: exportClock
                 )
+
+                accumulatedTimings.decodeMs += segTiming.decodeMs
+                accumulatedTimings.opticalFlowMs += segTiming.opticalFlowMs
+                accumulatedTimings.metalWarpMs += segTiming.metalWarpMs
+                accumulatedTimings.encodeAppendMs += segTiming.encodeAppendMs
 
                 completedSegmentNames.append(segmentName)
                 segmentCounter += 1
@@ -364,11 +383,14 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             .appendingPathComponent("chop_export_\(jobID).mov")
         try? FileManager.default.removeItem(at: finalURL)
 
+        let stitchStart = exportClock.now
         try await stitchSegmentsPassthrough(
             segmentURLs: segmentURLs,
             outputURL: finalURL,
             creationDate: originalCreationDate
         )
+        accumulatedTimings.stitchMs = Self.elapsedMs(from: stitchStart, to: exportClock.now)
+        accumulatedTimings.totalMs = Self.elapsedMs(from: exportStartInstant, to: exportClock.now)
 
         CheckpointStore.removeJob(jobID: jobID)
 
@@ -388,8 +410,14 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             totalWrittenFrames: writtenFrames,
             durationSeconds: Double(writtenFrames) / Double(TimelinePlan.fps),
             originalCreationDate: originalCreationDate,
-            completedSegmentCount: segmentURLs.count
+            completedSegmentCount: segmentURLs.count,
+            stageTimings: accumulatedTimings
         )
+    }
+
+    static func elapsedMs(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
+        let d = start.duration(to: end)
+        return (Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18) * 1000.0
     }
 
     private func encodeSegment(
@@ -409,7 +437,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         uses10BitAdaptor: Bool,
         onPairFinished: @escaping @Sendable (Int, Double) -> Void,
         clock: ContinuousClock
-    ) async throws -> Int64 {
+    ) async throws -> (Int64, StageTimingBreakdown) {
         writer.startSession(atSourceTime: .zero)
 
         let writerQueue = DispatchQueue(label: "com.chopapp.exporter.writer.\(spec.segmentIndex)", qos: .userInitiated)
@@ -418,7 +446,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         let useSmoothing = configuration.smoothInterpolation && flowEngine != nil
 
         // Bounded pull-driven queue: VideoToolbox requests media data on writerQueue without busy polling
-        let segmentFrames = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int64, Error>) in
+        let result = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Int64, StageTimingBreakdown), Error>) in
             let state = SegmentPullState(
                 spec: spec,
                 plan: plan,
@@ -449,7 +477,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                         videoInput.markAsFinished()
                         writer.finishWriting {
                             if writer.status == .completed {
-                                continuation.resume(returning: state.segmentWrittenFrames)
+                                continuation.resume(returning: (state.segmentWrittenFrames, state.timings))
                             } else {
                                 let msg = writer.error?.localizedDescription ?? "status=\(writer.status.rawValue)"
                                 continuation.resume(throwing: SegmentedExportError.encodingFailed(msg))
@@ -464,7 +492,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             }
         }
 
-        return segmentFrames
+        return result
     }
 
     private func createSegmentWriterWithFallback(
@@ -715,6 +743,7 @@ private final class SegmentPullState: @unchecked Sendable {
 
     private(set) var segmentWrittenFrames: Int64 = 0
     private(set) var hasFinished: Bool = false
+    private(set) var timings = StageTimingBreakdown()
 
     func markFinished() {
         hasFinished = true
@@ -852,11 +881,13 @@ private final class SegmentPullState: @unchecked Sendable {
            let srcBuf = currentSourceBuffer,
            let dstBuf = currentTargetBuffer {
             let policy = thermalGuard.policy(for: quality)
+            let t0 = clock.now
             currentFlowResult = try engine.computeFlowPairSync(
                 frameA: srcBuf,
                 frameB: dstBuf,
                 accuracy: policy.flowAccuracy
             )
+            timings.opticalFlowMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
         } else {
             currentFlowResult = nil
         }
@@ -893,6 +924,7 @@ private final class SegmentPullState: @unchecked Sendable {
             throw ImageDecodeError.pixelBufferAllocationFailed
         }
 
+        let warpStart = clock.now
         if is10Bit, let staging = warpStagingBuffer {
             try flowEngine.warpFrameSync(
                 frameA: srcBuf,
@@ -911,6 +943,7 @@ private final class SegmentPullState: @unchecked Sendable {
                 into: outBuffer
             )
         }
+        timings.metalWarpMs += SegmentedVideoExporter.elapsedMs(from: warpStart, to: clock.now)
 
         try appendPreparedPixelBuffer(outBuffer, adaptor: adaptor)
     }
@@ -941,6 +974,7 @@ private final class SegmentPullState: @unchecked Sendable {
         _ pixelBuffer: CVPixelBuffer,
         adaptor: AVAssetWriterInputPixelBufferAdaptor
     ) throws {
+        let t0 = clock.now
         let pts = CMTime(
             value: segmentWrittenFrames * TimelinePlan.frameDurationValue,
             timescale: TimelinePlan.timescale
@@ -948,6 +982,7 @@ private final class SegmentPullState: @unchecked Sendable {
         guard adaptor.append(pixelBuffer, withPresentationTime: pts) else {
             throw SegmentedExportError.encodingFailed("adaptor.append thất bại tại khung \(segmentWrittenFrames)")
         }
+        timings.encodeAppendMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
         segmentWrittenFrames += 1
     }
 
@@ -965,6 +1000,8 @@ private final class SegmentPullState: @unchecked Sendable {
     }
 
     private func decodeItemSync(at itemIndex: Int) throws -> CVPixelBuffer {
+        let t0 = clock.now
+        defer { timings.decodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now) }
         let buffer = try sourcePool.dequeueBuffer()
         let item = items[itemIndex]
 

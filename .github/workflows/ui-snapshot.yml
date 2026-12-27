@@ -1,0 +1,201 @@
+name: UI Snapshots & Stage Timing Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Snapshot label (e.g. before or after)'
+        required: true
+        default: 'before'
+        type: string
+      screens:
+        description: 'Comma-separated screen specs name:screen:theme:size'
+        required: false
+        default: '01_library_dark:library:dark:medium,02_editor_dark:editor:dark:medium,03_format_dark:format:dark:medium,04_settings_dark:settings:dark:medium,05_editor_light:editor:light:medium'
+        type: string
+
+jobs:
+  snapshot-and-benchmark:
+    name: Simulator UI Snapshots & Stage Timings
+    runs-on: macos-15
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16.4
+        run: |
+          if [ -d "/Applications/Xcode_16.4.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          else
+            LATEST_XCODE=$(ls -d /Applications/Xcode_16*.app /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+            [ -n "$LATEST_XCODE" ] && sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Generate Chop.xcodeproj via XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Select modern iPhone Simulator (iPhone 16 Pro / 16)
+        id: sim
+        run: |
+          SIM_INFO=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys, re
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime: continue
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+              sdk_match = 1 if ver[0] == 18 else 0
+              for d in devices:
+                  if not d.get("isAvailable"): continue
+                  name = d.get("name", "")
+                  if "iPhone" not in name: continue
+                  model_score = 10
+                  if "16 Pro" in name and "Max" not in name: model_score = 100
+                  elif "16" in name and "Max" not in name and "Plus" not in name and "e" not in name: model_score = 90
+                  elif "15 Pro" in name and "Max" not in name: model_score = 80
+                  elif "SE" in name: model_score = 1
+                  candidates.append((sdk_match, model_score, ver, name, d["udid"]))
+          candidates.sort(reverse=True)
+          if not candidates:
+              sys.exit("No available iPhone simulator found")
+          _, _, ver, name, udid = candidates[0]
+          print(f"{udid}|{name}|iOS {ver[0]}.{ver[1]}")
+          ')
+          SIM_UDID="${SIM_INFO%%|*}"
+          echo "Selected Simulator: $SIM_INFO"
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+
+      - name: Run PerformanceBaselineTests (Per-Stage Timing Measurement)
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project Chop.xcodeproj \
+            -scheme Chop \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build-sim \
+            -only-testing:ChopTests/PerformanceBaselineTests \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee perf_bench.log
+          grep -E "PERF_BENCH_" perf_bench.log > perf_summary.txt || true
+          cat perf_summary.txt
+
+      - name: Capture Simulator UI Screenshots
+        run: |
+          set -euo pipefail
+          SIM_UDID="${{ steps.sim.outputs.udid }}"
+          TAG="${{ inputs.tag }}"
+          mkdir -p "ui_snapshots/${TAG}"
+
+          xcrun simctl status_bar "$SIM_UDID" override \
+            --time "9:41" \
+            --dataNetwork 5g \
+            --wifiMode active \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 \
+            --batteryState charged \
+            --batteryLevel 100 || true
+
+          APP_PATH="build-sim/Build/Products/Debug-iphonesimulator/Chop.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          DATA_DIR=$(xcrun simctl get_app_container "$SIM_UDID" com.chopapp.chop data)
+          DEMO_DIR="$DATA_DIR/Documents/demo_burst"
+          mkdir -p "$DEMO_DIR"
+
+          # Generate 8 crisp realistic photographic frames (sunlit street/foliage motion sequence)
+          python3 - "$DEMO_DIR" <<'PY'
+          import math, struct, zlib, sys
+          from pathlib import Path
+          out_dir = Path(sys.argv[1])
+          W, H = 540, 720
+          for idx in range(8):
+              shift = idx * 14
+              raw = bytearray()
+              for y in range(H):
+                  raw.append(0)
+                  ny = y / H
+                  for x in range(W):
+                      nx = x / W
+                      if ny < 0.44:
+                          # Warm sunlit coastal sky
+                          r = 162 + 60 * ny
+                          g = 194 + 34 * ny
+                          b = 226 - 10 * ny
+                          # Soft sun glow on upper right
+                          dx = nx - (0.72 + idx * 0.008)
+                          dy = ny - 0.18
+                          sun = math.exp(-(dx*dx + dy*dy) / 0.025)
+                          r += 55 * sun
+                          g += 42 * sun
+                          b += 15 * sun
+                      elif ny < 0.72:
+                          # Distant warm architectural facade & slate roof
+                          r = 148 - 22 * (ny - 0.44)
+                          g = 136 - 24 * (ny - 0.44)
+                          b = 122 - 20 * (ny - 0.44)
+                          if (int((x + shift * 0.4) / 48) % 2 == 0) and ny > 0.50 and ny < 0.64:
+                              r -= 38; g -= 34; b -= 28
+                      else:
+                          # Textured foliage & sunlit foreground street
+                          wave = math.sin((x + shift) * 0.06) * math.cos(y * 0.05) * 18
+                          r = 72 + wave * 0.7
+                          g = 114 + wave
+                          b = 64 + wave * 0.5
+                      # Moving foreground runner/cyclist silhouette & accent jacket
+                      cx = 0.28 + idx * 0.065
+                      cy = 0.66 + math.sin(idx * 0.7) * 0.015
+                      if (nx - cx)**2 / 0.0045 + (ny - cy)**2 / 0.018 < 1.0:
+                          r, g, b = 224, 82, 46
+                      elif (nx - cx)**2 / 0.0014 + (ny - (cy - 0.14))**2 / 0.0022 < 1.0:
+                          r, g, b = 42, 38, 36
+                      raw.extend((int(max(0, min(255, r))), int(max(0, min(255, g))), int(max(0, min(255, b)))))
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+              (out_dir / f"DEMO_{idx:03d}.png").write_bytes(png)
+          print(f"Generated 8 demo burst frames in {out_dir}")
+          PY
+
+          # Pre-warm app launch
+          xcrun simctl launch "$SIM_UDID" com.chopapp.chop -UI_SNAPSHOT_SCREEN library -UI_SNAPSHOT_DIR "$DEMO_DIR" || true
+          sleep 3.5
+          xcrun simctl terminate "$SIM_UDID" com.chopapp.chop || true
+          sleep 0.5
+
+          IFS=',' read -ra ENTRIES <<< "${{ inputs.screens }}"
+          for entry in "${ENTRIES[@]}"; do
+            IFS=':' read -r NAME SCREEN THEME SIZE <<< "$entry"
+            OUT_PNG="ui_snapshots/${TAG}/${NAME}.png"
+            echo "=== Capturing $NAME (screen=$SCREEN theme=$THEME size=$SIZE) ==="
+            xcrun simctl ui "$SIM_UDID" appearance "$THEME" || true
+            xcrun simctl ui "$SIM_UDID" content_size "${SIZE:-medium}" || true
+            xcrun simctl terminate "$SIM_UDID" com.chopapp.chop || true
+            sleep 0.5
+            xcrun simctl launch "$SIM_UDID" com.chopapp.chop \
+              -UI_SNAPSHOT_SCREEN "$SCREEN" \
+              -UI_SNAPSHOT_DIR "$DEMO_DIR" \
+              -UI_SNAPSHOT_THEME "$THEME"
+            sleep 3.5
+            xcrun simctl io "$SIM_UDID" screenshot "$OUT_PNG"
+          done
+          ls -lh "ui_snapshots/${TAG}/"
+
+      - name: Upload Snapshots & Timing Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chop-snapshots-${{ inputs.tag }}
+          path: |
+            ui_snapshots/${{ inputs.tag }}/
+            perf_summary.txt
+          retention-days: 14

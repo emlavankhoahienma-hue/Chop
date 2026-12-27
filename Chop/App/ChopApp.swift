@@ -18,13 +18,24 @@ struct ChopApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LibraryView(
-                appearanceRaw: $appearanceRaw,
-                defaultQualityRaw: $defaultQualityRaw,
-                preserveOriginalDate: $preserveOriginalDate
-            )
+            Group {
+                if let snapshotScreen = SnapshotLaunchMode.screenName {
+                    SnapshotHostView(
+                        screen: snapshotScreen,
+                        appearanceRaw: $appearanceRaw,
+                        defaultQualityRaw: $defaultQualityRaw,
+                        preserveOriginalDate: $preserveOriginalDate
+                    )
+                } else {
+                    LibraryView(
+                        appearanceRaw: $appearanceRaw,
+                        defaultQualityRaw: $defaultQualityRaw,
+                        preserveOriginalDate: $preserveOriginalDate
+                    )
+                }
+            }
             .tint(.primary)
-            .preferredColorScheme(appearanceMode.preferredColorScheme)
+            .preferredColorScheme(SnapshotLaunchMode.forcedColorScheme ?? appearanceMode.preferredColorScheme)
         }
     }
 }
