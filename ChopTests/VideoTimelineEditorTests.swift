@@ -269,8 +269,10 @@ final class VideoTimelineEditorTests: XCTestCase {
         let comp = AVMutableComposition()
         let vAsset = AVURLAsset(url: videoOnlyURL)
         let aAsset = AVURLAsset(url: m4aURL)
-        let vTrack = try XCTUnwrap(try await vAsset.loadTracks(withMediaType: .video).first)
-        let aTrack = try XCTUnwrap(try await aAsset.loadTracks(withMediaType: .audio).first)
+        let loadedVTracks = try await vAsset.loadTracks(withMediaType: .video)
+        let loadedATracks = try await aAsset.loadTracks(withMediaType: .audio)
+        let vTrack = try XCTUnwrap(loadedVTracks.first)
+        let aTrack = try XCTUnwrap(loadedATracks.first)
         let vRange = try await vTrack.load(.timeRange)
 
         let compV = try XCTUnwrap(comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
