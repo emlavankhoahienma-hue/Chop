@@ -195,18 +195,18 @@ final class VideoTimelineEditorTests: XCTestCase {
 
         let item = try await VideoTimelineEngine.inspectClip(at: clipURL)
         let built = try await VideoTimelineEngine.buildComposition(clips: [item], audioTrackConfig: nil)
-        XCTAssertEqual(built.renderSize.width, 528)
-        XCTAssertEqual(built.renderSize.height, 704)
+        XCTAssertEqual(built.renderSize.width, 540)
+        XCTAssertEqual(built.renderSize.height, 720)
 
         let gen = AVAssetImageGenerator(asset: built.composition)
         gen.videoComposition = built.videoComposition
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = .zero
         let cg = try await gen.image(at: .zero).image
-        XCTAssertEqual(cg.width, 528)
-        XCTAssertEqual(cg.height, 704)
+        XCTAssertEqual(cg.width, 540)
+        XCTAssertEqual(cg.height, 720)
 
-        // Verify top edge (y=4) and bottom edge (y=699) are painted (not black letterbox bars)
+        // Verify top edge (y=4) and bottom edge (y=715) are painted (not black letterbox bars)
         let bytesPerRow = cg.width * 4
         var rgba = [UInt8](repeating: 0, count: bytesPerRow * cg.height)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -225,7 +225,7 @@ final class VideoTimelineEditorTests: XCTestCase {
             }
         }
         let topR = rgba[(4 * cg.width + cg.width / 2) * 4]
-        let botR = rgba[(699 * cg.width + cg.width / 2) * 4]
+        let botR = rgba[(715 * cg.width + cg.width / 2) * 4]
         XCTAssertGreaterThan(Int(topR), 100, "Top edge must contain video pixels without black bar")
         XCTAssertGreaterThan(Int(botR), 100, "Bottom edge must contain video pixels without black bar")
     }

@@ -15,6 +15,8 @@ struct VideoTimelineView: View {
     @State private var isPlaying = false
     @State private var currentTimeSeconds: Double = 0
     @State private var clipThumbnails: [UUID: [UIImage]] = [:]
+    @State private var stagePosterImage: UIImage?
+    @State private var isPlayerReadyForDisplay = false
     @State private var isRebuildingPlayer = false
     @State private var timeObserver: Any?
 
@@ -190,13 +192,29 @@ struct VideoTimelineView: View {
                 let fitW = min(availW, availH * ratio)
                 let fitH = fitW / ratio
 
-                VideoPlayerSurface(player: player, cornerRadius: ChopTheme.Radius.sm)
-                    .frame(width: fitW, height: fitH)
-                    .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        togglePlayback()
+                ZStack {
+                    if !isPlayerReadyForDisplay, let poster = stagePosterImage ?? activeClipPosterImage {
+                        Image(uiImage: poster)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: fitW, height: fitH)
+                            .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
                     }
+
+                    VideoPlayerSurface(
+                        player: player,
+                        cornerRadius: ChopTheme.Radius.sm,
+                        onReadyForDisplayChange: { ready in
+                            isPlayerReadyForDisplay = ready
+                        }
+                    )
+                    .frame(width: fitW, height: fitH)
+                }
+                .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    togglePlayback()
+                }
             }
 
             if isRebuildingPlayer {
@@ -583,6 +601,16 @@ struct VideoTimelineView: View {
         try? session.setActive(true)
     }
 
+    private var activeClipPosterImage: UIImage? {
+        if let active = selectedPlacement, let first = clipThumbnails[active.clip.id]?.first {
+            return first
+        }
+        if let firstClip = reducer.clips.first, let first = clipThumbnails[firstClip.id]?.first {
+            return first
+        }
+        return nil
+    }
+
     private func rebuildPlayerComposition(seekTo seconds: Double) {
         let clipsSnapshot = reducer.clips
         let audioSnapshot = reducer.audioTrack
@@ -594,19 +622,27 @@ struct VideoTimelineView: View {
                     clips: clipsSnapshot,
                     audioTrackConfig: audioSnapshot
                 )
+                let clamped = max(0, min(seconds, built.totalDuration.seconds))
+                let posterGen = AVAssetImageGenerator(asset: built.composition)
+                posterGen.videoComposition = built.videoComposition
+                posterGen.maximumSize = CGSize(width: 960, height: 960)
+                posterGen.requestedTimeToleranceBefore = CMTime(value: 30, timescale: 600)
+                posterGen.requestedTimeToleranceAfter = CMTime(value: 30, timescale: 600)
+                let posterTime = CMTime(seconds: clamped, preferredTimescale: VideoClipItem.timelineTimescale)
+                let posterUIImage: UIImage? = (try? await posterGen.image(at: posterTime).image).map { UIImage(cgImage: $0) }
+
                 let item = AVPlayerItem(asset: built.composition)
                 item.videoComposition = built.videoComposition
                 item.audioMix = built.audioMix
 
                 await MainActor.run {
+                    if let posterUIImage {
+                        stagePosterImage = posterUIImage
+                    }
                     removeTimeObserver()
                     player.replaceCurrentItem(with: item)
                     installTimeObserver()
-                    let clamped = min(seconds, built.totalDuration.seconds)
-                    currentTimeSeconds = max(0, clamped)
-                    if clamped > 0.01 {
-                        seek(toSeconds: clamped)
-                    }
+                    seek(toSeconds: clamped)
                     isRebuildingPlayer = false
                 }
             } catch {
@@ -702,19 +738,24 @@ struct VideoTimelineView: View {
 private struct VideoPlayerSurface: UIViewRepresentable {
     let player: AVPlayer
     let cornerRadius: CGFloat
+    let onReadyForDisplayChange: (Bool) -> Void
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
+        view.onReadyChange = onReadyForDisplayChange
         view.configure(player: player, cornerRadius: cornerRadius)
         return view
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.onReadyChange = onReadyForDisplayChange
         uiView.configure(player: player, cornerRadius: cornerRadius)
     }
 
     final class PlayerContainerView: UIView {
         let playerLayer = AVPlayerLayer()
+        var onReadyChange: ((Bool) -> Void)?
+        private var readyObservation: NSKeyValueObservation?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -723,10 +764,20 @@ private struct VideoPlayerSurface: UIViewRepresentable {
             layer.cornerCurve = .continuous
             playerLayer.videoGravity = .resizeAspect
             layer.addSublayer(playerLayer)
+            readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+                let ready = layer.isReadyForDisplay
+                DispatchQueue.main.async {
+                    self?.onReadyChange?(ready)
+                }
+            }
         }
 
         required init?(coder: NSCoder) {
             fatalError("init(coder:) has not been implemented")
+        }
+
+        deinit {
+            readyObservation?.invalidate()
         }
 
         func configure(player: AVPlayer, cornerRadius: CGFloat) {

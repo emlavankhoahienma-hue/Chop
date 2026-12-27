@@ -110,7 +110,7 @@ enum VideoTimelineEngine {
         let timescale = VideoClipItem.timelineTimescale
         let renderSize: CGSize
         if let preferred = preferredRenderSize {
-            renderSize = alignEven16Size(preferred)
+            renderSize = alignEvenSize(preferred)
         } else {
             renderSize = computeTargetRenderSize(from: clips[0].orientedDisplaySize)
         }
@@ -341,15 +341,12 @@ enum VideoTimelineEngine {
         let maxLong = 3840.0
         let maxArea = 8_294_400.0
         let scale = min(1.0, min(maxLong / max(w, h), sqrt(maxArea / (w * h))))
-        return alignEven16Size(CGSize(width: w * scale, height: h * scale))
+        return alignEvenSize(CGSize(width: w * scale, height: h * scale))
     }
 
-    private static func alignEven16Size(_ size: CGSize) -> CGSize {
-        let srcW = max(320.0, Double(size.width))
-        let srcH = max(320.0, Double(size.height))
-        let w = max(320, (Int(srcW.rounded(.down)) / 16) * 16)
-        let idealH = Double(w) * (srcH / srcW)
-        let h = max(320, Int((idealH / 16.0).rounded()) * 16)
+    private static func alignEvenSize(_ size: CGSize) -> CGSize {
+        let w = max(320, (Int(size.width.rounded()) / 2) * 2)
+        let h = max(320, (Int(size.height.rounded()) / 2) * 2)
         return CGSize(width: w, height: h)
     }
 }
