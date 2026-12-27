@@ -345,8 +345,11 @@ enum VideoTimelineEngine {
     }
 
     private static func alignEven16Size(_ size: CGSize) -> CGSize {
-        let w = max(320, (Int(size.width.rounded(.down)) / 16) * 16)
-        let h = max(320, (Int(size.height.rounded(.down)) / 16) * 16)
+        let srcW = max(320.0, Double(size.width))
+        let srcH = max(320.0, Double(size.height))
+        let w = max(320, (Int(srcW.rounded(.down)) / 16) * 16)
+        let idealH = Double(w) * (srcH / srcW)
+        let h = max(320, Int((idealH / 16.0).rounded()) * 16)
         return CGSize(width: w, height: h)
     }
 }

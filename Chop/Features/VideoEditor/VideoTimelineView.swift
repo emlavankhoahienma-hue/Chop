@@ -173,11 +173,18 @@ struct VideoTimelineView: View {
         .sensoryFeedback(.selection, trigger: feedbackCount)
     }
 
+    private var stageAspectRatio: CGFloat {
+        guard let first = reducer.clips.first else { return 3.0 / 4.0 }
+        let sz = first.orientedDisplaySize
+        return max(0.35, min(2.8, sz.width / max(1, sz.height)))
+    }
+
     private var videoStage: some View {
         ZStack {
             ChopTheme.Colors.previewCanvas
 
             VideoPlayerSurface(player: player)
+                .aspectRatio(stageAspectRatio, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
                 .padding(.horizontal, ChopTheme.Spacing.md)
                 .padding(.vertical, ChopTheme.Spacing.sm)

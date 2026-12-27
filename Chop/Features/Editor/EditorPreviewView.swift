@@ -381,7 +381,7 @@ struct EditorPreviewView: View {
 
                 HalideInstrumentButton(
                     icon: "music.note",
-                    label: controller.configuration.audioTrack != nil ? "Đã thêm" : "Nhạc",
+                    label: "Nhạc",
                     isHighlighted: controller.configuration.audioTrack != nil
                 ) {
                     controller.isPlaying = false

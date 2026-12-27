@@ -93,7 +93,12 @@ struct FormatQualitySheet: View {
                             .font(.footnote)
                             .foregroundStyle(ChopTheme.Colors.secondaryInk)
                         Spacer()
-                        Text("\(Int(resolvedOutputSize.width))×\(Int(resolvedOutputSize.height)) · \(estimatedMegabytesText)")
+                        Text(String(
+                            format: "%d×%d · %@",
+                            Int(resolvedOutputSize.width),
+                            Int(resolvedOutputSize.height),
+                            estimatedMegabytesText
+                        ))
                             .font(.footnote.weight(.medium).monospacedDigit())
                             .foregroundStyle(ChopTheme.Colors.primaryInk)
                     }
