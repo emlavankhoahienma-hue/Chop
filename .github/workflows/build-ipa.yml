@@ -57,13 +57,15 @@ jobs:
                   continue
               m = re.search(r"iOS-(\d+)-(\d+)", runtime)
               ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+              # Prefer iOS 18 runtime matching Xcode 16.4 SDK, then newest available
+              sdk_match = 1 if ver[0] == 18 else 0
               for d in devices:
                   if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      candidates.append((ver, d["name"], d["udid"]))
+                      candidates.append((sdk_match, ver, d["name"], d["udid"]))
           candidates.sort(reverse=True)
           if not candidates:
               sys.exit("No available iPhone simulator found")
-          ver, name, udid = candidates[0]
+          _, ver, name, udid = candidates[0]
           print(f"{udid}|{name}|iOS {ver[0]}.{ver[1]}")
           ')
           SIM_UDID="${SIM_INFO%%|*}"

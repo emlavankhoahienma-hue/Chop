@@ -157,7 +157,7 @@ struct OrderedPhotoPicker: UIViewControllerRepresentable {
             }
         }
 
-        private static func readBasicImageMetadataSync(
+        private nonisolated static func readBasicImageMetadataSync(
             url: URL
         ) -> (width: Int, height: Int, creationDate: Date?, exactTimestamp: Double?) {
             autoreleasepool {

@@ -1,5 +1,5 @@
 import Foundation
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreMedia
 import CoreVideo
 import Photos
@@ -133,7 +133,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         var resolvedHeight = Int(initialSize.height)
 
         var segmentCounter = completedSegmentNames.count
-        var emaSecondsPerPair: Double?
+        let emaLock = OSAllocatedUnfairLock<Double?>(initialState: nil)
         let exportClock = ContinuousClock()
 
         let bgTaskFlag = OSAllocatedUnfairLock(initialState: UIBackgroundTaskIdentifier.invalid)
@@ -256,16 +256,19 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                     flowEngine: flowEngine,
                     outputSize: actualSize,
                     uses10BitAdaptor: actualUses10Bit,
-                    onPairFinished: { completedPairIdx, pairElapsed in
-                        if completedPairIdx >= 5 {
-                            if let prev = emaSecondsPerPair {
-                                emaSecondsPerPair = 0.25 * pairElapsed + 0.75 * prev
-                            } else {
-                                emaSecondsPerPair = pairElapsed
+                    onPairFinished: { [thermalGuard = self.thermalGuard] completedPairIdx, pairElapsed in
+                        let currentEma: Double? = emaLock.withLock { state in
+                            if completedPairIdx >= 5 {
+                                if let prev = state {
+                                    state = 0.25 * pairElapsed + 0.75 * prev
+                                } else {
+                                    state = pairElapsed
+                                }
                             }
+                            return state
                         }
                         let remainingPairs = max(0, totalPairs - completedPairIdx)
-                        let eta = emaSecondsPerPair.map { $0 * Double(remainingPairs) }
+                        let eta = currentEma.map { $0 * Double(remainingPairs) }
                         let thermalPolicy = thermalGuard.policy(for: configuration.quality)
                         onProgress(ExportProgressUpdate(
                             completedPairs: completedPairIdx,
@@ -429,13 +432,12 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                 clock: clock
             )
 
-            var finishedCalled = false
             videoInput.requestMediaDataWhenReady(on: writerQueue) {
-                if finishedCalled { return }
+                guard !state.hasFinished else { return }
                 do {
                     let done = try state.drainWhileReady(videoInput: videoInput, adaptor: adaptor)
                     if done {
-                        finishedCalled = true
+                        state.markFinished()
                         videoInput.markAsFinished()
                         writer.finishWriting {
                             if writer.status == .completed {
@@ -447,7 +449,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                         }
                     }
                 } catch {
-                    finishedCalled = true
+                    state.markFinished()
                     videoInput.markAsFinished()
                     continuation.resume(throwing: error)
                 }
@@ -704,6 +706,11 @@ private final class SegmentPullState: @unchecked Sendable {
     private var pairStartInstant: ContinuousClock.Instant?
 
     private(set) var segmentWrittenFrames: Int64 = 0
+    private(set) var hasFinished: Bool = false
+
+    func markFinished() {
+        hasFinished = true
+    }
 
     init(
         spec: SegmentEncodingSpec,
