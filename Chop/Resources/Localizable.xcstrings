@@ -1,0 +1,50 @@
+{
+  "sourceLanguage" : "vi",
+  "strings" : {
+    "Chớp" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chớp"
+          }
+        }
+      }
+    },
+    "Chọn ảnh rời" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chọn ảnh rời"
+          }
+        }
+      }
+    },
+    "Lưu video" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lưu video"
+          }
+        }
+      }
+    },
+    "Cài đặt" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "vi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cài đặt"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

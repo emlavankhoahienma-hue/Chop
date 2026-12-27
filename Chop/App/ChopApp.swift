@@ -1,0 +1,29 @@
+import SwiftUI
+
+@main
+struct ChopApp: App {
+    @AppStorage("chop.appearanceMode") private var appearanceRaw: String = AppAppearanceMode.system.rawValue
+    @AppStorage("chop.defaultQuality") private var defaultQualityRaw: String = ExportQuality.high.rawValue
+    @AppStorage("chop.preserveOriginalDate") private var preserveOriginalDate: Bool = true
+
+    init() {
+        _ = GPUExecutionGate.shared
+        _ = DiskAndThermalGuard.shared
+        CheckpointStore.cleanupStaleArtifactsOnLaunch()
+    }
+
+    private var appearanceMode: AppAppearanceMode {
+        AppAppearanceMode(rawValue: appearanceRaw) ?? .system
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            LibraryView(
+                appearanceRaw: $appearanceRaw,
+                defaultQualityRaw: $defaultQualityRaw,
+                preserveOriginalDate: $preserveOriginalDate
+            )
+            .preferredColorScheme(appearanceMode.preferredColorScheme)
+        }
+    }
+}
