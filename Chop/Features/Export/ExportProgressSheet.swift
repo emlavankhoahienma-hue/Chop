@@ -85,7 +85,7 @@ struct ExportProgressSheet: View {
         .padding(.bottom, ChopTheme.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ChopTheme.Colors.surface)
-        .presentationDetents([.height(310)])
+        .presentationDetents([.height(330)])
         .presentationDragIndicator(isActiveExport ? .hidden : .visible)
         .interactiveDismissDisabled(isActiveExport)
         .sensoryFeedback(.success, trigger: successTrigger)
@@ -108,11 +108,20 @@ struct ExportProgressSheet: View {
         }
     }
 
+    private func stateIconBadge(_ systemName: String) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 22, weight: .medium))
+            .foregroundStyle(.primary)
+            .frame(width: 52, height: 52)
+            .background(ChopTheme.Colors.secondarySurface)
+            .clipShape(Circle())
+    }
+
     private var checkingView: some View {
         VStack(spacing: ChopTheme.Spacing.md) {
             ProgressView()
                 .tint(.primary)
-            Text("Đang kiểm tra bộ nhớ và chuẩn bị xuất...")
+            Text("Đang chuẩn bị xuất video...")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
@@ -120,9 +129,16 @@ struct ExportProgressSheet: View {
 
     private var exportingView: some View {
         VStack(spacing: ChopTheme.Spacing.md) {
-            Text("\(Int((progressFraction * 100).rounded()))%")
-                .font(.system(size: 40, weight: .semibold).monospacedDigit())
-                .foregroundStyle(.primary)
+            VStack(spacing: ChopTheme.Spacing.xs) {
+                Text("\(Int((progressFraction * 100).rounded()))%")
+                    .font(.system(size: 36, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+
+                Text(exportDetailLine)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -133,12 +149,8 @@ struct ExportProgressSheet: View {
                         .frame(width: max(8, geo.size.width * CGFloat(progressFraction)))
                 }
             }
-            .frame(height: 6)
-
-            Text(exportDetailLine)
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            .frame(height: 5)
+            .padding(.top, ChopTheme.Spacing.xs)
 
             if isThermalThrottling {
                 Text("Đang tự điều tiết tốc độ để giữ máy mát")
@@ -161,7 +173,7 @@ struct ExportProgressSheet: View {
         }
         let base = "Đang ghép ảnh \(completedPairs) / \(max(1, totalPairs))"
         if let eta = etaSeconds, eta >= 1.0 {
-            return "\(base) • Còn ~\(Int(eta.rounded())) giây"
+            return "\(base) · Còn ~\(Int(eta.rounded())) giây"
         }
         return base
     }
@@ -178,119 +190,130 @@ struct ExportProgressSheet: View {
 
     private func completedView(metadata: ExportedVideoMetadata) -> some View {
         VStack(spacing: ChopTheme.Spacing.md) {
-            Image(systemName: "checkmark.circle")
-                .font(.system(size: 36, weight: .regular))
-                .foregroundStyle(.primary)
+            stateIconBadge("checkmark")
 
-            Text("Đã lưu vào Thư viện Ảnh")
-                .font(.headline)
-
-            Text(metadata.formattedSummaryLine)
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
-
-            Spacer(minLength: ChopTheme.Spacing.xs)
-
-            Button("Xong") {
-                dismiss()
+            VStack(spacing: ChopTheme.Spacing.xs) {
+                Text("Đã lưu vào Thư viện Ảnh")
+                    .font(.headline)
+                Text(metadata.formattedSummaryLine)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(ChopPrimaryButtonStyle())
 
-            HStack(spacing: ChopTheme.Spacing.sm) {
-                Button("Chia sẻ") {
-                    showShareSheet = true
-                }
-                .buttonStyle(ChopSecondaryButtonStyle())
+            Spacer(minLength: 4)
 
-                Button("Chỉnh bản khác") {
-                    onAdjustAnother()
+            VStack(spacing: ChopTheme.Spacing.sm) {
+                Button("Xong") {
+                    dismiss()
                 }
-                .buttonStyle(ChopSecondaryButtonStyle())
+                .buttonStyle(ChopPrimaryButtonStyle())
+
+                HStack(spacing: ChopTheme.Spacing.sm) {
+                    Button("Chia sẻ") {
+                        showShareSheet = true
+                    }
+                    .buttonStyle(ChopSecondaryButtonStyle())
+
+                    Button("Chỉnh bản khác") {
+                        onAdjustAnother()
+                    }
+                    .buttonStyle(ChopSecondaryButtonStyle())
+                }
             }
         }
     }
 
     private func permissionDeniedView(metadata: ExportedVideoMetadata) -> some View {
         VStack(spacing: ChopTheme.Spacing.md) {
-            Image(systemName: "folder.badge.questionmark")
-                .font(.system(size: 32, weight: .regular))
-                .foregroundStyle(.primary)
+            stateIconBadge("folder")
 
-            Text("Chưa có quyền lưu thẳng vào Ảnh")
-                .font(.headline)
-
-            Text("Video đã xuất xong (\(metadata.formattedSummaryLine)). Bạn vẫn có thể lưu vào Tệp hoặc chia sẻ ngay.")
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("Lưu vào Tệp / Chia sẻ") {
-                showShareSheet = true
+            VStack(spacing: ChopTheme.Spacing.xs) {
+                Text("Chưa có quyền lưu thẳng vào Ảnh")
+                    .font(.headline)
+                Text("Video đã xuất xong (\(metadata.formattedSummaryLine)). Bạn có thể lưu vào Tệp hoặc chia sẻ ngay.")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
-            .buttonStyle(ChopPrimaryButtonStyle())
 
-            Button("Mở Cài đặt quyền") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
+            Spacer(minLength: 4)
+
+            VStack(spacing: ChopTheme.Spacing.sm) {
+                Button("Lưu vào Tệp / Chia sẻ") {
+                    showShareSheet = true
                 }
+                .buttonStyle(ChopPrimaryButtonStyle())
+
+                Button("Mở Cài đặt quyền") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+                .buttonStyle(ChopSecondaryButtonStyle())
             }
-            .buttonStyle(ChopSecondaryButtonStyle())
         }
     }
 
     private func insufficientDiskView(message: String, standardMB: Int) -> some View {
         VStack(spacing: ChopTheme.Spacing.md) {
-            Image(systemName: "externaldrive.badge.exclamationmark")
-                .font(.system(size: 32, weight: .regular))
-                .foregroundStyle(.primary)
+            stateIconBadge("externaldrive")
 
-            Text("Không đủ dung lượng trống")
-                .font(.headline)
+            VStack(spacing: ChopTheme.Spacing.xs) {
+                Text("Không đủ dung lượng trống")
+                    .font(.headline)
+                Text(message)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
 
-            Text(message)
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            Spacer(minLength: 4)
 
-            if activeConfig.quality != .standard {
-                Button("Xuất bản Chuẩn 1080p (~\(standardMB) MB)") {
-                    activeConfig.quality = .standard
-                    onFallbackStandardQuality()
-                    startExport(checkpoint: nil)
+            VStack(spacing: ChopTheme.Spacing.sm) {
+                if activeConfig.quality != .standard {
+                    Button("Xuất bản Chuẩn 1080p (~\(standardMB) MB)") {
+                        activeConfig.quality = .standard
+                        onFallbackStandardQuality()
+                        startExport(checkpoint: nil)
+                    }
+                    .buttonStyle(ChopPrimaryButtonStyle())
                 }
-                .buttonStyle(ChopPrimaryButtonStyle())
-            }
 
-            Button("Đóng") {
-                dismiss()
+                Button("Đóng") {
+                    dismiss()
+                }
+                .buttonStyle(ChopSecondaryButtonStyle())
             }
-            .buttonStyle(ChopSecondaryButtonStyle())
         }
     }
 
     private func failedView(message: String) -> some View {
         VStack(spacing: ChopTheme.Spacing.md) {
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 32, weight: .regular))
-                .foregroundStyle(.primary)
+            stateIconBadge("exclamationmark.triangle")
 
-            Text("Không thể xuất video")
-                .font(.headline)
-
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("Thử lại") {
-                startExport(checkpoint: pendingCheckpoint)
+            VStack(spacing: ChopTheme.Spacing.xs) {
+                Text("Không thể xuất video")
+                    .font(.headline)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
             }
-            .buttonStyle(ChopPrimaryButtonStyle())
 
-            Button("Đóng") {
-                dismiss()
+            Spacer(minLength: 4)
+
+            VStack(spacing: ChopTheme.Spacing.sm) {
+                Button("Thử lại") {
+                    startExport(checkpoint: pendingCheckpoint)
+                }
+                .buttonStyle(ChopPrimaryButtonStyle())
+
+                Button("Đóng") {
+                    dismiss()
+                }
+                .buttonStyle(ChopSecondaryButtonStyle())
             }
-            .buttonStyle(ChopSecondaryButtonStyle())
         }
     }
 

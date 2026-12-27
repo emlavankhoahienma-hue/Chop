@@ -93,7 +93,7 @@ enum CheckpointStore {
         if let items = try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) {
             for item in items {
                 let name = item.lastPathComponent
-                if name == stagingFolderName || name == benchmarkFolderName || name.hasPrefix("chop_export_") || name.hasPrefix("Chop_") {
+                if name == stagingFolderName || name == benchmarkFolderName || name.hasPrefix("chop_export_") || name.hasPrefix("chop_res_") || name.hasPrefix("chop_exp_res_") || name.hasPrefix("Chop_") {
                     try? fm.removeItem(at: item)
                 }
             }
@@ -130,7 +130,7 @@ enum CheckpointStore {
         ) {
             for item in tempItems {
                 let name = item.lastPathComponent
-                if name.hasPrefix("chop_export_") || name.hasPrefix("Chop_") || name == stagingFolderName {
+                if name.hasPrefix("chop_export_") || name.hasPrefix("chop_res_") || name.hasPrefix("chop_exp_res_") || name.hasPrefix("Chop_") || name == stagingFolderName {
                     let values = try? item.resourceValues(forKeys: [.contentModificationDateKey])
                     let modified = values?.contentModificationDate ?? .distantPast
                     if modified < cutoff {

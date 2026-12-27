@@ -23,6 +23,7 @@ struct ChopApp: App {
                 defaultQualityRaw: $defaultQualityRaw,
                 preserveOriginalDate: $preserveOriginalDate
             )
+            .tint(.primary)
             .preferredColorScheme(appearanceMode.preferredColorScheme)
         }
     }

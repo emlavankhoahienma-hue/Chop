@@ -973,34 +973,63 @@ private final class SegmentPullState: @unchecked Sendable {
             return buffer
         }
 
-        guard let localID = item.localIdentifier,
-              let asset = assetCache[localID] ?? PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil).firstObject else {
+        guard let asset = BurstLibraryService.shared.resolveAsset(for: item, assetCache: assetCache) else {
             throw ImageDecodeError.photoAssetMissing
         }
 
-        // Synchronous bridge on writerQueue (non-main) to avoid unbounded prefetch RAM
-        let sem = DispatchSemaphore(value: 0)
+        // Layer 1: Direct file URL on writerQueue (zero full-file Data copy in RAM)
+        let editSem = DispatchSemaphore(value: 0)
         var resolvedURL: URL?
         let editOptions = PHContentEditingInputRequestOptions()
-        editOptions.isNetworkAccessAllowed = false
+        editOptions.isNetworkAccessAllowed = true
         editOptions.canHandleAdjustmentData = { _ in true }
         asset.requestContentEditingInput(with: editOptions) { input, _ in
             resolvedURL = input?.fullSizeImageURL
-            sem.signal()
+            editSem.signal()
         }
-        sem.wait()
+        editSem.wait()
 
         if let url = resolvedURL {
             try decoder.decodeURLSync(url: url, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
             return buffer
         }
 
+        // Layer 2: Stream PHAssetResource directly to a short-lived temp file (works on all burst sub-assets)
+        let resources = PHAssetResource.assetResources(for: asset)
+        if let resource = resources.first(where: { $0.type == .fullSizePhoto })
+            ?? resources.first(where: { $0.type == .photo })
+            ?? resources.first(where: { $0.type == .alternatePhoto })
+            ?? resources.first {
+            let ext = (resource.originalFilename as NSString).pathExtension
+            let safeExt = ext.isEmpty ? "heic" : ext
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chop_exp_res_\(UUID().uuidString).\(safeExt)")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            let resOptions = PHAssetResourceRequestOptions()
+            resOptions.isNetworkAccessAllowed = true
+            let resSem = DispatchSemaphore(value: 0)
+            var resError: Error?
+            PHAssetResourceManager.default().writeData(for: resource, toFile: tempURL, options: resOptions) { error in
+                resError = error
+                resSem.signal()
+            }
+            resSem.wait()
+
+            if resError == nil, FileManager.default.fileExists(atPath: tempURL.path) {
+                try decoder.decodeURLSync(url: tempURL, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
+                return buffer
+            }
+        }
+
+        // Layer 3: PHImageManager data fallback
         var fallbackData: Data?
         var fallbackError: Error?
         let imgOptions = PHImageRequestOptions()
         imgOptions.isSynchronous = true
-        imgOptions.isNetworkAccessAllowed = false
+        imgOptions.isNetworkAccessAllowed = true
         imgOptions.deliveryMode = .highQualityFormat
+        imgOptions.version = .current
         PHImageManager.default().requestImageDataAndOrientation(for: asset, options: imgOptions) { data, _, _, info in
             fallbackData = data
             fallbackError = info?[PHImageErrorKey] as? Error

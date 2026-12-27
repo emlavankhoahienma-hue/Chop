@@ -5,6 +5,7 @@ import CoreVideo
 import ImageIO
 import Metal
 import Photos
+import UIKit
 
 enum ImageDecodeError: LocalizedError, Sendable {
     case invalidImageSource
@@ -143,22 +144,46 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
             return
         }
 
-        guard let localID = item.localIdentifier else {
-            throw ImageDecodeError.photoAssetMissing
-        }
-        let asset = assetCache[localID]
-            ?? PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil).firstObject
-        guard let asset else {
+        guard let asset = BurstLibraryService.shared.resolveAsset(for: item, assetCache: assetCache) else {
             throw ImageDecodeError.photoAssetMissing
         }
 
+        // Layer 1: Direct file URL (zero extra RAM copy)
         if let localURL = await resolveOriginalURL(for: asset) {
             try decodeURLSync(url: localURL, targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer)
             return
         }
 
+        // Layer 2: Stream primary PHAssetResource to temp file (works for all non-representative burst frames)
+        if let tempURL = await exportPrimaryResourceToTempFile(for: asset) {
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            try decodeURLSync(url: tempURL, targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer)
+            return
+        }
+
+        // Layer 3: PHImageManager data fallback
         let imageData = try await requestImageDataFallback(for: asset)
         try decodeDataSync(data: imageData, targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer)
+    }
+
+    func renderUIImageSync(
+        _ uiImage: UIImage,
+        targetSize: CGSize,
+        aspectFill: Bool,
+        into pixelBuffer: CVPixelBuffer
+    ) throws {
+        try autoreleasepool {
+            let baseImage: CIImage
+            if let cgImage = uiImage.cgImage {
+                let orientation = Self.cgImageOrientation(from: uiImage.imageOrientation)
+                baseImage = CIImage(cgImage: cgImage).oriented(orientation)
+            } else if let ci = uiImage.ciImage {
+                baseImage = ci
+            } else {
+                throw ImageDecodeError.thumbnailCreationFailed
+            }
+            renderCIImageSync(baseImage, targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer)
+        }
     }
 
     func decodeURLSync(
@@ -323,8 +348,16 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
             throw ImageDecodeError.thumbnailCreationFailed
         }
 
+        renderCIImageSync(CIImage(cgImage: cgImage), targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer)
+    }
+
+    private func renderCIImageSync(
+        _ ciImage: CIImage,
+        targetSize: CGSize,
+        aspectFill: Bool,
+        into pixelBuffer: CVPixelBuffer
+    ) {
         let targetRect = CGRect(origin: .zero, size: targetSize)
-        let ciImage = CIImage(cgImage: cgImage)
         let srcExtent = ciImage.extent
         let scaleX = targetSize.width / max(1, srcExtent.width)
         let scaleY = targetSize.height / max(1, srcExtent.height)
@@ -351,6 +384,20 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
         Self.attachDisplayP3ColorSpace(to: pixelBuffer)
     }
 
+    static func cgImageOrientation(from orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
+        switch orientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+
     private static func supportsSubsampleUTI(_ uti: String) -> Bool {
         let lower = uti.lowercased()
         return lower.contains("jpeg") ||
@@ -363,7 +410,7 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
     private func resolveOriginalURL(for asset: PHAsset) async -> URL? {
         await withCheckedContinuation { continuation in
             let options = PHContentEditingInputRequestOptions()
-            options.isNetworkAccessAllowed = false
+            options.isNetworkAccessAllowed = true
             options.canHandleAdjustmentData = { _ in true }
             asset.requestContentEditingInput(with: options) { input, _ in
                 continuation.resume(returning: input?.fullSizeImageURL)
@@ -371,10 +418,40 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
         }
     }
 
+    private func exportPrimaryResourceToTempFile(for asset: PHAsset) async -> URL? {
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let resource = resources.first(where: { $0.type == .fullSizePhoto })
+            ?? resources.first(where: { $0.type == .photo })
+            ?? resources.first(where: { $0.type == .alternatePhoto })
+            ?? resources.first else {
+            return nil
+        }
+
+        let ext = (resource.originalFilename as NSString).pathExtension
+        let safeExt = ext.isEmpty ? "heic" : ext
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chop_res_\(UUID().uuidString).\(safeExt)")
+        try? FileManager.default.removeItem(at: tempURL)
+
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+
+        return await withCheckedContinuation { continuation in
+            PHAssetResourceManager.default().writeData(for: resource, toFile: tempURL, options: options) { error in
+                if error == nil, FileManager.default.fileExists(atPath: tempURL.path) {
+                    continuation.resume(returning: tempURL)
+                } else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
     private func requestImageDataFallback(for asset: PHAsset) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             let options = PHImageRequestOptions()
-            options.isNetworkAccessAllowed = false
+            options.isNetworkAccessAllowed = true
             options.deliveryMode = .highQualityFormat
             options.version = .current
 

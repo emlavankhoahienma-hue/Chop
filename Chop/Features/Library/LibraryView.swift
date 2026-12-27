@@ -411,7 +411,7 @@ struct LibraryView: View {
         downloadingBurstID = group.id
         downloadProgress = nil
 
-        downloadTask = Task {
+        downloadTask = Task.detached(priority: .userInitiated) {
             let rawItems = BurstLibraryService.shared.fetchAllFrames(inBurstIdentifier: group.id)
             if rawItems.count < 2 {
                 await MainActor.run {
@@ -471,7 +471,7 @@ struct LibraryView: View {
                 showSinglePhotoAlert = true
                 return
             }
-            Task {
+            Task.detached(priority: .userInitiated) {
                 do {
                     try await BurstLibraryService.shared.ensureLocalAvailability(for: picked.items) { _, _ in }
                     let sorted = await SubsecondTimestampSorter.sortItems(picked.items)
@@ -619,6 +619,7 @@ private struct BurstCardView: View {
         .task(id: group.coverAssetIdentifier) {
             thumbnail = await BurstLibraryService.shared.loadThumbnail(
                 forAssetIdentifier: group.coverAssetIdentifier,
+                burstIdentifier: group.id,
                 targetSize: CGSize(width: 420, height: 315)
             )
         }

@@ -27,6 +27,15 @@ final class BurstLibraryService: @unchecked Sendable {
 
     private let imageManager = PHCachingImageManager()
 
+    static func allAssetsFetchOptions(sortedByCreationDate: Bool = false) -> PHFetchOptions {
+        let options = PHFetchOptions()
+        options.includeAllBurstAssets = true
+        if sortedByCreationDate {
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        }
+        return options
+    }
+
     func authorizationStatus() -> PHAuthorizationStatus {
         PHPhotoLibrary.authorizationStatus(for: .readWrite)
     }
@@ -59,9 +68,7 @@ final class BurstLibraryService: @unchecked Sendable {
         var results: [BurstGroupSummary] = []
         results.reserveCapacity(representatives.count)
 
-        let allBurstOptions = PHFetchOptions()
-        allBurstOptions.includeAllBurstAssets = true
-        allBurstOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let allBurstOptions = Self.allAssetsFetchOptions(sortedByCreationDate: true)
 
         representatives.enumerateObjects { asset, _, _ in
             guard let burstID = asset.burstIdentifier, !seenBurstIDs.contains(burstID) else {
@@ -85,16 +92,18 @@ final class BurstLibraryService: @unchecked Sendable {
     }
 
     func fetchAllFrames(inBurstIdentifier burstID: String) -> [FrameSourceItem] {
-        let options = PHFetchOptions()
-        options.includeAllBurstAssets = true
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-
+        let options = Self.allAssetsFetchOptions(sortedByCreationDate: true)
         let assets = PHAsset.fetchAssets(withBurstIdentifier: burstID, options: options)
         var items: [FrameSourceItem] = []
         items.reserveCapacity(assets.count)
 
         assets.enumerateObjects { asset, index, _ in
-            items.append(Self.makeFrameSourceItem(from: asset, pickerOrderIndex: index, isBurstMember: true))
+            items.append(Self.makeFrameSourceItem(
+                from: asset,
+                pickerOrderIndex: index,
+                isBurstMember: true,
+                burstIdentifierOverride: burstID
+            ))
         }
         return items
     }
@@ -103,15 +112,16 @@ final class BurstLibraryService: @unchecked Sendable {
         guard !identifiers.isEmpty else { return ([], false) }
         let status = authorizationStatus()
 
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        let fetched = PHAsset.fetchAssets(
+            withLocalIdentifiers: identifiers,
+            options: Self.allAssetsFetchOptions()
+        )
         var assetByID: [String: PHAsset] = [:]
         fetched.enumerateObjects { asset, _, _ in
             assetByID[asset.localIdentifier] = asset
         }
 
-        let allBurstOptions = PHFetchOptions()
-        allBurstOptions.includeAllBurstAssets = true
-        allBurstOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let allBurstOptions = Self.allAssetsFetchOptions(sortedByCreationDate: true)
 
         var result: [FrameSourceItem] = []
         var seenAssetIDs = Set<String>()
@@ -130,7 +140,8 @@ final class BurstLibraryService: @unchecked Sendable {
                     result.append(Self.makeFrameSourceItem(
                         from: member,
                         pickerOrderIndex: orderCounter,
-                        isBurstMember: true
+                        isBurstMember: true,
+                        burstIdentifierOverride: burstID
                     ))
                     orderCounter += 1
                 }
@@ -139,7 +150,8 @@ final class BurstLibraryService: @unchecked Sendable {
                 result.append(Self.makeFrameSourceItem(
                     from: asset,
                     pickerOrderIndex: orderCounter,
-                    isBurstMember: asset.burstIdentifier != nil
+                    isBurstMember: asset.burstIdentifier != nil,
+                    burstIdentifierOverride: asset.burstIdentifier
                 ))
                 orderCounter += 1
             }
@@ -148,23 +160,66 @@ final class BurstLibraryService: @unchecked Sendable {
         return (result, detectedLimitedPartial)
     }
 
+    /// Resolves PHAssets reliably for both regular photos AND non-representative burst sub-assets.
+    /// PhotoKit's `fetchAssets(withLocalIdentifiers:options:)` can drop non-representative burst frames,
+    /// so any burst sequence is always fetched via `fetchAssets(withBurstIdentifier:options:)` with `includeAllBurstAssets = true`.
     func fetchExistingAssets(for items: [FrameSourceItem]) -> [String: PHAsset] {
-        let ids = items.compactMap(\.localIdentifier)
-        guard !ids.isEmpty else { return [:] }
-        let result = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
         var map: [String: PHAsset] = [:]
-        result.enumerateObjects { asset, _, _ in
-            map[asset.localIdentifier] = asset
+        let allOptions = Self.allAssetsFetchOptions()
+
+        var burstIDs = Set<String>()
+        var neededLocalIDs = Set<String>()
+        for item in items {
+            if let burstID = item.burstIdentifier {
+                burstIDs.insert(burstID)
+            }
+            if let localID = item.localIdentifier {
+                neededLocalIDs.insert(localID)
+            }
         }
+
+        for burstID in burstIDs {
+            let burstResult = PHAsset.fetchAssets(withBurstIdentifier: burstID, options: allOptions)
+            burstResult.enumerateObjects { asset, _, _ in
+                if neededLocalIDs.contains(asset.localIdentifier) {
+                    map[asset.localIdentifier] = asset
+                }
+            }
+        }
+
+        let remainingIDs = neededLocalIDs.filter { map[$0] == nil }
+        if !remainingIDs.isEmpty {
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(remainingIDs), options: allOptions)
+            fetched.enumerateObjects { asset, _, _ in
+                map[asset.localIdentifier] = asset
+            }
+        }
+
         return map
     }
 
-    func countExistingItems(in items: [FrameSourceItem]) -> Int {
-        let localIDs = items.compactMap(\.localIdentifier)
-        var count = 0
-        if !localIDs.isEmpty {
-            count += PHAsset.fetchAssets(withLocalIdentifiers: localIDs, options: nil).count
+    func resolveAsset(for item: FrameSourceItem, assetCache: [String: PHAsset]) -> PHAsset? {
+        guard let localID = item.localIdentifier else { return nil }
+        if let cached = assetCache[localID] {
+            return cached
         }
+        let allOptions = Self.allAssetsFetchOptions()
+        if let burstID = item.burstIdentifier {
+            let burstAssets = PHAsset.fetchAssets(withBurstIdentifier: burstID, options: allOptions)
+            var matched: PHAsset?
+            burstAssets.enumerateObjects { asset, _, stop in
+                if asset.localIdentifier == localID {
+                    matched = asset
+                    stop.pointee = true
+                }
+            }
+            if let matched { return matched }
+        }
+        return PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: allOptions).firstObject
+    }
+
+    func countExistingItems(in items: [FrameSourceItem]) -> Int {
+        var count = fetchExistingAssets(for: items).count
         for item in items {
             if let url = item.stagedFileURL, FileManager.default.fileExists(atPath: url.path) {
                 count += 1
@@ -175,14 +230,37 @@ final class BurstLibraryService: @unchecked Sendable {
 
     func loadThumbnail(
         forAssetIdentifier localIdentifier: String,
+        burstIdentifier: String? = nil,
         targetSize: CGSize
     ) async -> UIImage? {
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-        guard let asset = fetched.firstObject else { return nil }
+        let allOptions = Self.allAssetsFetchOptions()
+        var targetAsset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: allOptions).firstObject
+        if targetAsset == nil, let burstID = burstIdentifier {
+            let burstAssets = PHAsset.fetchAssets(withBurstIdentifier: burstID, options: allOptions)
+            burstAssets.enumerateObjects { asset, _, stop in
+                if asset.localIdentifier == localIdentifier {
+                    targetAsset = asset
+                    stop.pointee = true
+                }
+            }
+        }
+        guard let asset = targetAsset else { return nil }
         return await loadThumbnail(for: asset, targetSize: targetSize)
     }
 
     func loadThumbnail(for asset: PHAsset, targetSize: CGSize) async -> UIImage? {
+        await requestUIImage(for: asset, targetSize: targetSize, contentMode: .aspectFill)
+    }
+
+    func loadPreviewUIImage(for asset: PHAsset, targetSize: CGSize) async -> UIImage? {
+        await requestUIImage(for: asset, targetSize: targetSize, contentMode: .aspectFit)
+    }
+
+    private func requestUIImage(
+        for asset: PHAsset,
+        targetSize: CGSize,
+        contentMode: PHImageContentMode
+    ) async -> UIImage? {
         await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
             options.deliveryMode = .highQualityFormat
@@ -194,7 +272,7 @@ final class BurstLibraryService: @unchecked Sendable {
             imageManager.requestImage(
                 for: asset,
                 targetSize: targetSize,
-                contentMode: .aspectFill,
+                contentMode: contentMode,
                 options: options
             ) { image, info in
                 let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
@@ -253,39 +331,31 @@ final class BurstLibraryService: @unchecked Sendable {
     private func downloadAssetFromCloud(_ asset: PHAsset) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let options = PHContentEditingInputRequestOptions()
+                let options = PHImageRequestOptions()
                 options.isNetworkAccessAllowed = true
-                options.canHandleAdjustmentData = { _ in true }
+                options.deliveryMode = .highQualityFormat
+                options.version = .current
 
-                asset.requestContentEditingInput(with: options) { input, info in
-                    if let cancelled = info[PHContentEditingInputCancelledKey] as? Bool, cancelled {
+                PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, info in
+                    if let cancelled = info?[PHImageCancelledKey] as? Bool, cancelled {
                         continuation.resume(throwing: BurstLibraryError.cancelled)
                         return
                     }
-                    if let error = info[PHContentEditingInputErrorKey] as? NSError {
-                        if error.domain == NSURLErrorDomain || error.code == 3164 {
-                            continuation.resume(throwing: BurstLibraryError.iCloudOffline)
-                        } else {
-                            continuation.resume(throwing: BurstLibraryError.iCloudOffline)
-                        }
-                        return
-                    }
-                    if input?.fullSizeImageURL != nil {
+                    if data != nil {
                         continuation.resume(returning: ())
                     } else {
                         continuation.resume(throwing: BurstLibraryError.iCloudOffline)
                     }
                 }
             }
-        } onCancel: {
-            // Task cancellation propagates immediately between downloads
-        }
+        } onCancel: {}
     }
 
     static func makeFrameSourceItem(
         from asset: PHAsset,
         pickerOrderIndex: Int,
-        isBurstMember: Bool
+        isBurstMember: Bool,
+        burstIdentifierOverride: String? = nil
     ) -> FrameSourceItem {
         let filename = PHAssetResource.assetResources(for: asset).first?.originalFilename
         return FrameSourceItem(
@@ -297,7 +367,8 @@ final class BurstLibraryService: @unchecked Sendable {
             pickerOrderIndex: pickerOrderIndex,
             pixelWidth: asset.pixelWidth,
             pixelHeight: asset.pixelHeight,
-            isBurstMember: isBurstMember
+            isBurstMember: isBurstMember,
+            burstIdentifier: burstIdentifierOverride ?? asset.burstIdentifier
         )
     }
 }

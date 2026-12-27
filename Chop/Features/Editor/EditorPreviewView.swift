@@ -56,7 +56,7 @@ struct EditorPreviewView: View {
         let src = controller.primarySourcePixelSize
         switch controller.configuration.aspectRatio {
         case .original:
-            return max(0.4, min(2.4, src.width / max(1, src.height)))
+            return max(0.45, min(2.2, src.width / max(1, src.height)))
         case .vertical9x16:
             return 9.0 / 16.0
         case .square1x1:
@@ -76,6 +76,15 @@ struct EditorPreviewView: View {
         )
     }
 
+    private var trimRangeLabel: String {
+        let start = controller.configuration.trimStartIndex + 1
+        let end = controller.configuration.trimEndIndex + 1
+        if start == 1 && end == items.count {
+            return "\(items.count) ảnh"
+        }
+        return "\(start)–\(end) / \(items.count)"
+    }
+
     var body: some View {
         Group {
             if sourcesMissing {
@@ -84,11 +93,11 @@ struct EditorPreviewView: View {
                 editorContent
             }
         }
-        .background(ChopTheme.Colors.background.ignoresSafeArea())
+        .background(ChopTheme.Colors.previewCanvas.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text("\(controller.trimmedFrameCount) ảnh • \(String(format: "%.1fs", exportDurationEstimate))")
+                Text("\(controller.trimmedFrameCount) ảnh · \(String(format: "%.1fs", exportDurationEstimate))")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(.primary)
             }
@@ -149,6 +158,7 @@ struct EditorPreviewView: View {
 
     private var editorContent: some View {
         VStack(spacing: 0) {
+            // Media Preview Stage
             ZStack {
                 ChopTheme.Colors.previewCanvas
 
@@ -158,7 +168,9 @@ struct EditorPreviewView: View {
                 )
                 .aspectRatio(previewAspectRatioValue, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
-                .padding(ChopTheme.Spacing.md)
+                .padding(.horizontal, ChopTheme.Spacing.md)
+                .padding(.vertical, ChopTheme.Spacing.md)
+                .contentShape(Rectangle())
                 .onTapGesture {
                     controller.isPlaying.toggle()
                     feedbackCounter += 1
@@ -167,30 +179,55 @@ struct EditorPreviewView: View {
                 if !controller.isFirstFrameReady {
                     ProgressView()
                         .tint(.primary)
+                } else if !controller.isPlaying {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 52, height: 52)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
+                        .allowsHitTesting(false)
                 }
 
-                if corruptBannerVisible && controller.skippedCorruptCount > 0 {
-                    VStack {
-                        Text("Đã bỏ qua \(controller.skippedCorruptCount) ảnh lỗi dữ liệu")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, ChopTheme.Spacing.md)
-                            .padding(.vertical, ChopTheme.Spacing.sm)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
-                            .padding(.top, ChopTheme.Spacing.md)
-                        Spacer()
+                VStack(spacing: ChopTheme.Spacing.xs) {
+                    if corruptBannerVisible && controller.skippedCorruptCount > 0 {
+                        statusPill("Đã bỏ qua \(controller.skippedCorruptCount) ảnh lỗi dữ liệu")
+                    } else if controller.isSmoothingPreview && controller.isFirstFrameReady {
+                        statusPill("Đang làm mượt xem trước...")
                     }
+                    Spacer()
                 }
+                .padding(.top, ChopTheme.Spacing.md)
+                .allowsHitTesting(false)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            // Unified Clean Editing Deck
             VStack(spacing: ChopTheme.Spacing.md) {
-                if controller.isSmoothingPreview {
-                    Text("Đang làm mượt xem trước...")
-                        .font(.caption)
+                HStack(spacing: ChopTheme.Spacing.sm) {
+                    Button {
+                        controller.isPlaying.toggle()
+                        feedbackCounter += 1
+                    } label: {
+                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(ChopTheme.Colors.secondarySurface)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .frame(minWidth: ChopTheme.Metrics.minTouchTarget, minHeight: 36, alignment: .leading)
+
+                    Text("\(formatTimecode(controller.currentPlaybackSeconds)) / \(formatTimecode(controller.activeDurationSeconds))")
+                        .font(.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
+
+                    Spacer()
+
+                    Text(trimRangeLabel)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
 
                 TrimScrubBar(
@@ -222,13 +259,14 @@ struct EditorPreviewView: View {
                     }
                 )
 
-                controlChipRow
+                toolControlStrip
 
                 Button("Lưu video") {
                     controller.isPlaying = false
                     showExportSheet = true
                 }
                 .buttonStyle(ChopPrimaryButtonStyle())
+                .padding(.top, ChopTheme.Spacing.xs)
             }
             .padding(.horizontal, ChopTheme.Spacing.lg)
             .padding(.top, ChopTheme.Spacing.md)
@@ -242,42 +280,42 @@ struct EditorPreviewView: View {
         }
     }
 
-    private var controlChipRow: some View {
+    private var toolControlStrip: some View {
         HStack(spacing: ChopTheme.Spacing.sm) {
-            EditorControlChip(
+            EditorToolButton(
                 icon: "gauge.with.needle",
-                title: "Tốc độ",
-                value: controller.configuration.speed.label
+                label: controller.configuration.speed.label,
+                isActive: controller.configuration.speed != .normal
             ) {
                 controller.configuration.speed = controller.configuration.speed.next()
                 controller.rebuildTimeline()
                 feedbackCounter += 1
             }
 
-            EditorControlChip(
+            EditorToolButton(
                 icon: "repeat",
-                title: "Lặp",
-                value: controller.configuration.loopStyle.label
+                label: controller.configuration.loopStyle.label,
+                isActive: controller.configuration.loopStyle != .forward
             ) {
                 controller.configuration.loopStyle = controller.configuration.loopStyle.next()
                 controller.rebuildTimeline()
                 feedbackCounter += 1
             }
 
-            EditorControlChip(
+            EditorToolButton(
                 icon: "waveform.path",
-                title: "Làm mượt",
-                value: controller.configuration.smoothInterpolation ? "Bật" : "Tắt"
+                label: controller.configuration.smoothInterpolation ? "Mượt" : "Gốc",
+                isActive: controller.configuration.smoothInterpolation
             ) {
                 controller.configuration.smoothInterpolation.toggle()
                 controller.rebuildTimeline()
                 feedbackCounter += 1
             }
 
-            EditorControlChip(
+            EditorToolButton(
                 icon: "aspectratio",
-                title: controller.configuration.quality.shortLabel,
-                value: controller.configuration.aspectRatio.label
+                label: "\(controller.configuration.quality.shortLabel) · \(controller.configuration.aspectRatio.label)",
+                isActive: controller.configuration.aspectRatio != .original || controller.configuration.quality != defaultQuality
             ) {
                 showFormatSheet = true
                 feedbackCounter += 1
@@ -285,15 +323,34 @@ struct EditorPreviewView: View {
         }
     }
 
+    private func statusPill(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, ChopTheme.Spacing.md)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial)
+            .clipShape(Capsule())
+    }
+
     private var missingSourcesView: some View {
         VStack(spacing: ChopTheme.Spacing.lg) {
             Image(systemName: "photo.on.rectangle.angled")
-                .font(.system(size: 36, weight: .regular))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 28, weight: .regular))
+                .foregroundStyle(.primary)
+                .frame(width: 60, height: 60)
+                .background(ChopTheme.Colors.secondarySurface)
+                .clipShape(Circle())
 
-            Text("Ảnh gốc không còn trong Thư viện")
-                .font(.headline)
-                .multilineTextAlignment(.center)
+            VStack(spacing: ChopTheme.Spacing.xs) {
+                Text("Ảnh gốc không còn trong Thư viện")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text("Loạt ảnh này có thể đã bị xóa khỏi ứng dụng Ảnh.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
 
             Button("Quay về Thư viện") {
                 dismiss()
@@ -303,6 +360,17 @@ struct EditorPreviewView: View {
         }
         .padding(ChopTheme.Spacing.xxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ChopTheme.Colors.background)
+    }
+
+    private func formatTimecode(_ seconds: Double) -> String {
+        let clamped = max(0, seconds)
+        let mins = Int(clamped) / 60
+        let secs = clamped - Double(mins * 60)
+        if mins > 0 {
+            return String(format: "%d:%04.1f", mins, secs)
+        }
+        return String(format: "%.1fs", secs)
     }
 
     private func resetConfiguration() {
@@ -321,43 +389,43 @@ struct EditorPreviewView: View {
         guard hasPhotoKitItems else { return }
 
         photoRelay.onChange = { [items] in
-            let remaining = BurstLibraryService.shared.countExistingItems(in: items)
-            if remaining < 2 {
-                sourcesMissing = true
-                controller.isPlaying = false
+            Task.detached(priority: .utility) {
+                let remaining = BurstLibraryService.shared.countExistingItems(in: items)
+                if remaining < 2 {
+                    await MainActor.run {
+                        sourcesMissing = true
+                        controller.isPlaying = false
+                    }
+                }
             }
         }
         PHPhotoLibrary.shared().register(photoRelay)
     }
 }
 
-private struct EditorControlChip: View {
+private struct EditorToolButton: View {
     let icon: String
-    let title: String
-    let value: String
+    let label: String
+    let isActive: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 2) {
+            VStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
-                Text(value)
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.6))
+                Text(label)
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.65))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
             }
             .frame(maxWidth: .infinity)
-            .frame(minHeight: 54)
+            .frame(height: 54)
             .padding(.horizontal, ChopTheme.Spacing.xs)
-            .background(ChopTheme.Colors.secondarySurface)
-            .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.md, style: .continuous))
+            .background(isActive ? ChopTheme.Colors.activePillSurface : ChopTheme.Colors.secondarySurface)
+            .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -375,8 +443,8 @@ private struct TrimScrubBar: View {
 
     @State private var isDragging = false
 
-    private let barHeight: CGFloat = 46
-    private let handleWidth: CGFloat = 14
+    private let barHeight: CGFloat = 48
+    private let handleWidth: CGFloat = 15
 
     var body: some View {
         GeometryReader { geo in
@@ -426,41 +494,51 @@ private struct TrimScrubBar: View {
                         }
                 )
 
-                // Dimmed excluded prefix & suffix
-                Rectangle()
-                    .fill(Color.black.opacity(0.55))
-                    .frame(width: max(0, leftHandleX), height: barHeight)
-                    .allowsHitTesting(false)
+                // Dimmed excluded regions
+                if leftHandleX > 0 {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.60))
+                        .frame(width: leftHandleX + 2, height: barHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
+                        .allowsHitTesting(false)
+                }
 
-                Rectangle()
-                    .fill(Color.black.opacity(0.55))
-                    .frame(width: max(0, totalWidth - (rightHandleX + handleWidth)), height: barHeight)
-                    .offset(x: rightHandleX + handleWidth)
-                    .allowsHitTesting(false)
+                if totalWidth - (rightHandleX + handleWidth) > 0 {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.60))
+                        .frame(width: max(0, totalWidth - (rightHandleX + handleWidth)) + 2, height: barHeight)
+                        .offset(x: rightHandleX + handleWidth - 2)
+                        .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
+                        .allowsHitTesting(false)
+                }
 
-                // Top & bottom trim rails in single accent color
+                // Subtle top & bottom trim rails in single accent color
                 VStack {
                     Rectangle()
                         .fill(ChopTheme.Colors.accent)
-                        .frame(height: 2.5)
+                        .frame(height: 2)
                     Spacer()
                     Rectangle()
                         .fill(ChopTheme.Colors.accent)
-                        .frame(height: 2.5)
+                        .frame(height: 2)
                 }
                 .frame(width: max(0, (rightHandleX + handleWidth) - leftHandleX), height: barHeight)
                 .offset(x: leftHandleX)
                 .allowsHitTesting(false)
 
-                // Playhead needle
-                Rectangle()
+                // Crisp high-contrast playhead capsule
+                Capsule()
                     .fill(Color.white)
-                    .frame(width: 2, height: barHeight - 4)
-                    .offset(x: playheadX)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.black.opacity(0.35), lineWidth: 0.5)
+                    }
+                    .frame(width: 3, height: barHeight - 6)
+                    .offset(x: max(leftHandleX + handleWidth, min(rightHandleX - 3, playheadX)))
                     .allowsHitTesting(false)
 
                 // Left trim handle
-                trimHandle
+                trimHandle(isLeft: true)
                     .offset(x: leftHandleX)
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -484,7 +562,7 @@ private struct TrimScrubBar: View {
                     )
 
                 // Right trim handle
-                trimHandle
+                trimHandle(isLeft: false)
                     .offset(x: rightHandleX)
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -511,12 +589,19 @@ private struct TrimScrubBar: View {
         .frame(height: barHeight)
     }
 
-    private var trimHandle: some View {
+    private func trimHandle(isLeft: Bool) -> some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(ChopTheme.Colors.accent)
+            UnevenRoundedRectangle(
+                topLeadingRadius: isLeft ? ChopTheme.Radius.sm : 2,
+                bottomLeadingRadius: isLeft ? ChopTheme.Radius.sm : 2,
+                bottomTrailingRadius: isLeft ? 2 : ChopTheme.Radius.sm,
+                topTrailingRadius: isLeft ? 2 : ChopTheme.Radius.sm,
+                style: .continuous
+            )
+            .fill(ChopTheme.Colors.accent)
+
             Capsule()
-                .fill(Color.white)
+                .fill(Color.white.opacity(0.95))
                 .frame(width: 2.5, height: 16)
         }
         .frame(width: handleWidth, height: barHeight)

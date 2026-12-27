@@ -12,13 +12,14 @@ enum ChopTheme {
     }
 
     enum Radius {
-        static let sm: CGFloat = 8
-        static let md: CGFloat = 12
-        static let lg: CGFloat = 16
+        static let sm: CGFloat = 10
+        static let md: CGFloat = 14
+        static let lg: CGFloat = 18
     }
 
     enum Metrics {
-        static let primaryButtonHeight: CGFloat = 48
+        static let primaryButtonHeight: CGFloat = 50
+        static let secondaryButtonHeight: CGFloat = 46
         static let minTouchTarget: CGFloat = 44
         static let hairlineWidth: CGFloat = 0.5
     }
@@ -26,22 +27,27 @@ enum ChopTheme {
     enum Colors {
         static let background = Color(uiColor: dynamicColor(
             light: UIColor(red: 0.961, green: 0.961, blue: 0.969, alpha: 1),
-            dark: UIColor(red: 0.055, green: 0.055, blue: 0.063, alpha: 1)
+            dark: UIColor(red: 0.047, green: 0.047, blue: 0.055, alpha: 1)
         ))
 
         static let previewCanvas = Color(uiColor: dynamicColor(
-            light: UIColor(red: 0.918, green: 0.918, blue: 0.937, alpha: 1),
+            light: UIColor(red: 0.925, green: 0.925, blue: 0.941, alpha: 1),
             dark: UIColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1)
         ))
 
         static let surface = Color(uiColor: dynamicColor(
             light: UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1),
-            dark: UIColor(red: 0.110, green: 0.110, blue: 0.118, alpha: 1)
+            dark: UIColor(red: 0.098, green: 0.098, blue: 0.110, alpha: 1)
         ))
 
         static let secondarySurface = Color(uiColor: dynamicColor(
-            light: UIColor(red: 0.918, green: 0.918, blue: 0.933, alpha: 1),
-            dark: UIColor(red: 0.173, green: 0.173, blue: 0.180, alpha: 1)
+            light: UIColor(red: 0.933, green: 0.933, blue: 0.949, alpha: 1),
+            dark: UIColor(red: 0.157, green: 0.157, blue: 0.173, alpha: 1)
+        ))
+
+        static let activePillSurface = Color(uiColor: dynamicColor(
+            light: UIColor(red: 0.875, green: 0.875, blue: 0.894, alpha: 1),
+            dark: UIColor(red: 0.220, green: 0.220, blue: 0.240, alpha: 1)
         ))
 
         static let primaryActionBackground = Color(uiColor: dynamicColor(
@@ -54,6 +60,7 @@ enum ChopTheme {
             dark: UIColor(red: 0.067, green: 0.067, blue: 0.075, alpha: 1)
         ))
 
+        /// Single muted shutter accent — reserved exclusively for trim handles/rails and active export progress.
         static let accent = Color(uiColor: dynamicColor(
             light: UIColor(red: 0.839, green: 0.286, blue: 0.188, alpha: 1),
             dark: UIColor(red: 0.898, green: 0.353, blue: 0.251, alpha: 1)
@@ -98,14 +105,14 @@ struct ChopPrimaryButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.headline)
+            .font(.body.weight(.semibold))
             .foregroundStyle(ChopTheme.Colors.primaryActionForeground)
             .frame(maxWidth: .infinity)
             .frame(minHeight: ChopTheme.Metrics.primaryButtonHeight)
             .padding(.horizontal, ChopTheme.Spacing.lg)
             .background(
                 ChopTheme.Colors.primaryActionBackground
-                    .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1.0) : 0.35)
+                    .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.32)
             )
             .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.md, style: .continuous))
     }
@@ -117,13 +124,13 @@ struct ChopSecondaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(Color.primary.opacity(isEnabled ? 1.0 : 0.4))
+            .foregroundStyle(Color.primary.opacity(isEnabled ? 0.92 : 0.38))
             .frame(maxWidth: .infinity)
-            .frame(minHeight: ChopTheme.Metrics.minTouchTarget)
+            .frame(minHeight: ChopTheme.Metrics.secondaryButtonHeight)
             .padding(.horizontal, ChopTheme.Spacing.md)
             .background(
                 ChopTheme.Colors.secondarySurface
-                    .opacity(configuration.isPressed ? 0.75 : 1.0)
+                    .opacity(configuration.isPressed ? 0.72 : 1.0)
             )
             .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.md, style: .continuous))
     }

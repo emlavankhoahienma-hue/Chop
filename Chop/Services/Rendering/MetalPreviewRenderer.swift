@@ -4,6 +4,7 @@ import ImageIO
 import Metal
 import MetalKit
 import Photos
+import QuartzCore
 import SwiftUI
 import UIKit
 import os
@@ -147,13 +148,16 @@ final class PreviewPlaybackController {
     @ObservationIgnored private let decoder = ImageDownsampleDecoder()
     @ObservationIgnored private var flowEngine: OpticalFlowEngine?
     @ObservationIgnored private var assetCache: [String: PHAsset] = [:]
-    @ObservationIgnored private var invalidIndices = Set<Int>()
+    @ObservationIgnored private let invalidIndicesLock = OSAllocatedUnfairLock(initialState: Set<Int>())
+    @ObservationIgnored private let inFlightLock = OSAllocatedUnfairLock(initialState: Set<Int>())
+    @ObservationIgnored private let decodeSemaphore = AsyncSemaphore(value: 2)
     @ObservationIgnored private var decodeTask: Task<Void, Never>?
     @ObservationIgnored private var flowTask: Task<Void, Never>?
     @ObservationIgnored private var filmstripTask: Task<Void, Never>?
     @ObservationIgnored private var lastTickTime: CFTimeInterval = 0
     @ObservationIgnored private var frameAccumulator: Double = 0
     @ObservationIgnored private var previewTargetSize: CGSize = CGSize(width: 720, height: 540)
+    @ObservationIgnored private var lastValidBuffer: CVPixelBuffer?
 
     init(items: [FrameSourceItem], configuration: ExportConfiguration) {
         self.items = items
@@ -180,6 +184,10 @@ final class PreviewPlaybackController {
         currentPlan?.durationSeconds ?? 0
     }
 
+    var currentPlaybackSeconds: Double {
+        Double(currentFrameIndex) / Double(TimelinePlan.fps)
+    }
+
     var normalizedPlayheadProgress: Double {
         guard let plan = currentPlan, plan.totalFrameCount > 1 else { return 0 }
         return Double(currentFrameIndex) / Double(plan.totalFrameCount - 1)
@@ -196,6 +204,8 @@ final class PreviewPlaybackController {
         filmstripTask?.cancel()
         frameCache.clear()
         flowCache.clear()
+        inFlightLock.withLock { $0.removeAll() }
+        lastValidBuffer = nil
         flowEngine?.flushCaches()
     }
 
@@ -208,6 +218,7 @@ final class PreviewPlaybackController {
         if let plan = currentPlan, currentFrameIndex >= plan.totalFrameCount {
             currentFrameIndex = 0
         }
+        prefetchLookahead(aroundPlanFrame: currentFrameIndex)
         restartBackgroundFlowPrecompute()
     }
 
@@ -215,7 +226,7 @@ final class PreviewPlaybackController {
         guard let plan = currentPlan, plan.totalFrameCount > 0 else { return }
         let clamped = max(0, min(1, progress))
         currentFrameIndex = Int((clamped * Double(plan.totalFrameCount - 1)).rounded())
-        ensureFrameLoaded(forPlanFrame: currentFrameIndex)
+        prefetchLookahead(aroundPlanFrame: currentFrameIndex)
     }
 
     func advancePlaybackIfNeeded(timestamp: CFTimeInterval) -> TimelineFrameSpec? {
@@ -239,26 +250,26 @@ final class PreviewPlaybackController {
         }
 
         let spec = plan.frameSpec(at: currentFrameIndex)
-        if frameCache.buffer(forIndex: spec.sourceIndex) == nil || frameCache.buffer(forIndex: spec.targetIndex) == nil {
-            ensureFrameLoaded(forPlanFrame: currentFrameIndex)
-        }
+        prefetchLookahead(aroundPlanFrame: currentFrameIndex)
         return spec
     }
 
     func resolveBuffer(forIndex index: Int) -> CVPixelBuffer? {
         if let buf = frameCache.buffer(forIndex: index) {
+            lastValidBuffer = buf
             return buf
         }
-        // Fallback to nearest already-decoded valid frame for zero-black-frame playback
-        for offset in 1...6 {
+        for offset in 1...8 {
             if index - offset >= 0, let prev = frameCache.buffer(forIndex: index - offset) {
+                lastValidBuffer = prev
                 return prev
             }
             if index + offset < items.count, let next = frameCache.buffer(forIndex: index + offset) {
+                lastValidBuffer = next
                 return next
             }
         }
-        return nil
+        return lastValidBuffer
     }
 
     func cachedFlow(from src: Int, to dst: Int) -> OpticalFlowPairResult? {
@@ -275,47 +286,53 @@ final class PreviewPlaybackController {
         let itemsSnapshot = items
         let assetsSnapshot = assetCache
         let targetSize = previewTargetSize
-        let startIdx = configuration.trimStartIndex
+        let startIdx = max(0, min(itemsSnapshot.count - 1, configuration.trimStartIndex))
 
         decodeTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
+            guard let self, !itemsSnapshot.isEmpty else { return }
 
-            if startIdx < itemsSnapshot.count {
-                if let firstBuf = await self.decodeSinglePreviewFrame(
-                    item: itemsSnapshot[startIdx],
-                    assetCache: assetsSnapshot,
-                    targetSize: targetSize
-                ) {
-                    self.frameCache.insert(firstBuf, forIndex: startIdx)
-                    await MainActor.run {
-                        self.isFirstFrameReady = true
-                    }
+            // Decode the very first frame immediately so preview renders in < 100ms
+            if let firstBuf = await self.decodeSinglePreviewFrame(
+                item: itemsSnapshot[startIdx],
+                assetCache: assetsSnapshot,
+                targetSize: targetSize
+            ) {
+                self.frameCache.insert(firstBuf, forIndex: startIdx)
+                await MainActor.run {
+                    self.lastValidBuffer = firstBuf
+                    self.isFirstFrameReady = true
                 }
+            } else {
+                self.markInvalidIndex(startIdx)
             }
 
-            // Fill remaining frames up to LRU window budget (~32-48 frames around trim start)
-            let windowLimit = min(itemsSnapshot.count, 36)
-            var corruptCount = 0
-            for offset in 0..<windowLimit {
+            // Warm initial sliding window around trim start within 48MB LRU budget
+            let windowLimit = min(itemsSnapshot.count, 32)
+            for offset in 1..<windowLimit {
                 if Task.isCancelled { return }
                 let idx = (startIdx + offset) % itemsSnapshot.count
-                if self.frameCache.buffer(forIndex: idx) != nil { continue }
-
-                if let buf = await self.decodeSinglePreviewFrame(
+                if self.frameCache.buffer(forIndex: idx) != nil || self.isInvalidIndex(idx) {
+                    continue
+                }
+                if !self.tryClaimInFlight(idx) { continue }
+                let decoded = await self.decodeSinglePreviewFrame(
                     item: itemsSnapshot[idx],
                     assetCache: assetsSnapshot,
                     targetSize: targetSize
-                ) {
+                )
+                self.releaseInFlight(idx)
+
+                if let buf = decoded {
                     self.frameCache.insert(buf, forIndex: idx)
-                    if offset == 0 {
-                        await MainActor.run { self.isFirstFrameReady = true }
+                    let ready = await self.isFirstFrameReady
+                    if !ready {
+                        await MainActor.run {
+                            self.lastValidBuffer = buf
+                            self.isFirstFrameReady = true
+                        }
                     }
                 } else {
-                    corruptCount += 1
-                    await MainActor.run {
-                        self.invalidIndices.insert(idx)
-                        self.skippedCorruptCount = corruptCount
-                    }
+                    self.markInvalidIndex(idx)
                 }
             }
 
@@ -326,13 +343,36 @@ final class PreviewPlaybackController {
         }
     }
 
-    private func ensureFrameLoaded(forPlanFrame frameIndex: Int) {
-        guard let plan = currentPlan else { return }
-        let spec = plan.frameSpec(at: frameIndex)
-        let needed = [spec.sourceIndex, spec.targetIndex].filter {
-            !invalidIndices.contains($0) && frameCache.buffer(forIndex: $0) == nil
+    private func prefetchLookahead(aroundPlanFrame frameIndex: Int) {
+        guard let plan = currentPlan, !plan.pairs.isEmpty else { return }
+        let currentSpec = plan.frameSpec(at: frameIndex)
+
+        var candidateIndices: [Int] = []
+        candidateIndices.reserveCapacity(14)
+
+        func appendIfNeeded(_ idx: Int) {
+            guard idx >= 0 && idx < items.count else { return }
+            guard !candidateIndices.contains(idx) else { return }
+            guard frameCache.buffer(forIndex: idx) == nil else { return }
+            guard !isInvalidIndex(idx) else { return }
+            if tryClaimInFlight(idx) {
+                candidateIndices.append(idx)
+            }
         }
-        guard !needed.isEmpty else { return }
+
+        appendIfNeeded(currentSpec.sourceIndex)
+        appendIfNeeded(currentSpec.targetIndex)
+
+        // Prefetch up to 10 pairs ahead in the active timeline direction (works for Forward, Reverse, Boomerang)
+        let pairCount = plan.pairs.count
+        for step in 1...min(10, pairCount) {
+            let pair = plan.pairs[(currentSpec.pairIndex + step) % pairCount]
+            appendIfNeeded(pair.sourceIndex)
+            appendIfNeeded(pair.targetIndex)
+            if candidateIndices.count >= 8 { break }
+        }
+
+        guard !candidateIndices.isEmpty else { return }
 
         let itemsSnapshot = items
         let assetsSnapshot = assetCache
@@ -340,13 +380,28 @@ final class PreviewPlaybackController {
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
-            for idx in needed where idx < itemsSnapshot.count {
-                if let buf = await self.decodeSinglePreviewFrame(
+            for idx in candidateIndices {
+                defer { self.releaseInFlight(idx) }
+                if Task.isCancelled { continue }
+                await self.decodeSemaphore.wait()
+                let buf = await self.decodeSinglePreviewFrame(
                     item: itemsSnapshot[idx],
                     assetCache: assetsSnapshot,
                     targetSize: targetSize
-                ) {
+                )
+                await self.decodeSemaphore.signal()
+
+                if let buf {
                     self.frameCache.insert(buf, forIndex: idx)
+                    let ready = await self.isFirstFrameReady
+                    if !ready {
+                        await MainActor.run {
+                            self.lastValidBuffer = buf
+                            self.isFirstFrameReady = true
+                        }
+                    }
+                } else {
+                    self.markInvalidIndex(idx)
                 }
             }
         }
@@ -447,12 +502,15 @@ final class PreviewPlaybackController {
                     idx = Int((Double(slot) / Double(slotCount - 1) * Double(itemsSnapshot.count - 1)).rounded())
                 }
                 let item = itemsSnapshot[min(itemsSnapshot.count - 1, idx)]
-                if let localID = item.localIdentifier, let asset = assetsSnapshot[localID] {
-                    if let img = await BurstLibraryService.shared.loadThumbnail(for: asset, targetSize: CGSize(width: 96, height: 96)) {
+                if let asset = BurstLibraryService.shared.resolveAsset(for: item, assetCache: assetsSnapshot) {
+                    if let img = await BurstLibraryService.shared.loadThumbnail(
+                        for: asset,
+                        targetSize: CGSize(width: 140, height: 140)
+                    ) {
                         thumbs.append(img)
                     }
                 } else if let url = item.stagedFileURL,
-                          let img = Self.loadSmallFileThumbnailSync(url: url, maxPixel: 96) {
+                          let img = Self.loadSmallFileThumbnailSync(url: url, maxPixel: 140) {
                     thumbs.append(img)
                 }
             }
@@ -461,6 +519,32 @@ final class PreviewPlaybackController {
             await MainActor.run {
                 self.filmstripThumbnails = finalThumbs
             }
+        }
+    }
+
+    private nonisolated func tryClaimInFlight(_ index: Int) -> Bool {
+        inFlightLock.withLock { set in
+            set.insert(index).inserted
+        }
+    }
+
+    private nonisolated func releaseInFlight(_ index: Int) {
+        inFlightLock.withLock { set in
+            set.remove(index)
+        }
+    }
+
+    private nonisolated func isInvalidIndex(_ index: Int) -> Bool {
+        invalidIndicesLock.withLock { $0.contains(index) }
+    }
+
+    private nonisolated func markInvalidIndex(_ index: Int) {
+        let totalInvalid = invalidIndicesLock.withLock { set -> Int in
+            set.insert(index)
+            return set.count
+        }
+        Task { @MainActor [weak self] in
+            self?.skippedCorruptCount = totalInvalid
         }
     }
 
@@ -486,6 +570,18 @@ final class PreviewPlaybackController {
             &pixelBuffer
         ) == kCVReturnSuccess, let buffer = pixelBuffer else {
             return nil
+        }
+
+        // Fast preview path: use iOS hardware thumbnail/medium cache for PhotoKit assets (~5ms/frame)
+        if let asset = BurstLibraryService.shared.resolveAsset(for: item, assetCache: assetCache) {
+            let requestSize = CGSize(
+                width: max(targetSize.width * 1.5, 640),
+                height: max(targetSize.height * 1.5, 640)
+            )
+            if let uiImage = await BurstLibraryService.shared.loadPreviewUIImage(for: asset, targetSize: requestSize),
+               (try? decoder.renderUIImageSync(uiImage, targetSize: targetSize, aspectFill: false, into: buffer)) != nil {
+                return buffer
+            }
         }
 
         do {
@@ -542,8 +638,14 @@ struct MetalPreviewView: UIViewRepresentable {
         view.enableSetNeedsDisplay = false
         view.isPaused = false
         view.framebufferOnly = true
+        view.isOpaque = false
+        view.backgroundColor = .clear
         view.colorPixelFormat = .bgra8Unorm
-        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.colorspace = ImageDownsampleDecoder.displayP3ColorSpace
+            metalLayer.isOpaque = false
+        }
         view.delegate = context.coordinator
         context.coordinator.configure(view: view)
         return view
@@ -629,6 +731,9 @@ struct MetalPreviewView: UIViewRepresentable {
 
         func draw(in view: MTKView) {
             guard !GPUExecutionGate.shared.isBackgrounded else { return }
+            let drawableSize = view.drawableSize
+            guard drawableSize.width >= 2, drawableSize.height >= 2 else { return }
+
             guard let commandQueue,
                   let renderPipeline,
                   let drawable = view.currentDrawable,
@@ -637,21 +742,26 @@ struct MetalPreviewView: UIViewRepresentable {
             }
 
             let now = CACurrentMediaTime()
-            guard let spec = MainActor.assumeIsolated({ controller.advancePlaybackIfNeeded(timestamp: now) }) else {
-                return
-            }
+            let spec = MainActor.assumeIsolated { controller.advancePlaybackIfNeeded(timestamp: now) }
 
-            let bufA = MainActor.assumeIsolated { controller.resolveBuffer(forIndex: spec.sourceIndex) }
-            let bufB = MainActor.assumeIsolated { controller.resolveBuffer(forIndex: spec.targetIndex) }
-            let flow = MainActor.assumeIsolated { controller.cachedFlow(from: spec.sourceIndex, to: spec.targetIndex) }
+            let bufA = spec.flatMap { s in MainActor.assumeIsolated { controller.resolveBuffer(forIndex: s.sourceIndex) } }
+            let bufB = spec.flatMap { s in MainActor.assumeIsolated { controller.resolveBuffer(forIndex: s.targetIndex) } }
+            let flow = spec.flatMap { s in MainActor.assumeIsolated { controller.cachedFlow(from: s.sourceIndex, to: s.targetIndex) } }
             let smooth = MainActor.assumeIsolated { controller.configuration.smoothInterpolation }
 
-            guard let primaryBuf = (spec.alpha < 0.5 ? (bufA ?? bufB) : (bufB ?? bufA)),
+            guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+
+            guard let spec,
+                  let primaryBuf = (spec.alpha < 0.5 ? (bufA ?? bufB) : (bufB ?? bufA)),
                   let primaryTex = makeTexture(from: primaryBuf, format: .bgra8Unorm) else {
+                // Present transparent clear pass until first frame arrives so background blends cleanly
+                if let clearEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDesc) {
+                    clearEncoder.endEncoding()
+                }
+                commandBuffer.present(drawable)
+                _ = GPUExecutionGate.shared.registerAndCommitPreviewBuffer(commandBuffer)
                 return
             }
-
-            guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
 
             var displayTexture: MTLTexture = primaryTex
 
@@ -705,7 +815,6 @@ struct MetalPreviewView: UIViewRepresentable {
                 displayTexture = outTex
             }
 
-            let drawableSize = view.drawableSize
             let texAspect = Float(displayTexture.width) / max(1, Float(displayTexture.height))
             let viewAspect = Float(drawableSize.width) / max(1, Float(drawableSize.height))
             let quadScale: SIMD2<Float>

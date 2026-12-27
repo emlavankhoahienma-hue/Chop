@@ -27,53 +27,103 @@ struct FormatQualitySheet: View {
                     dismiss()
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Color.primary)
-                .frame(minWidth: ChopTheme.Metrics.minTouchTarget, minHeight: ChopTheme.Metrics.minTouchTarget)
+                .foregroundStyle(.primary)
+                .frame(minWidth: ChopTheme.Metrics.minTouchTarget, minHeight: ChopTheme.Metrics.minTouchTarget, alignment: .trailing)
             }
 
             VStack(alignment: .leading, spacing: ChopTheme.Spacing.sm) {
                 Text("Tỉ lệ khung hình")
-                    .font(.subheadline.weight(.medium))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                Picker("Tỉ lệ khung hình", selection: $configuration.aspectRatio) {
+                HStack(spacing: ChopTheme.Spacing.xs) {
                     ForEach(AspectRatioOption.allCases) { option in
-                        Text(option.label).tag(option)
+                        let isSelected = configuration.aspectRatio == option
+                        Button {
+                            configuration.aspectRatio = option
+                        } label: {
+                            Text(option.label)
+                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? ChopTheme.Colors.primaryActionForeground : Color.primary.opacity(0.75))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 36)
+                                .background(
+                                    isSelected
+                                        ? ChopTheme.Colors.primaryActionBackground
+                                        : Color.clear
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm - 2, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
+                .padding(3)
+                .background(ChopTheme.Colors.secondarySurface)
+                .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
             }
 
             VStack(alignment: .leading, spacing: ChopTheme.Spacing.sm) {
                 Text("Chất lượng xuất")
-                    .font(.subheadline.weight(.medium))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(.secondary)
 
-                Picker("Chất lượng xuất", selection: $configuration.quality) {
-                    ForEach(ExportQuality.allCases) { quality in
-                        Text(quality.title).tag(quality)
+                VStack(spacing: 0) {
+                    ForEach(Array(ExportQuality.allCases.enumerated()), id: \.element.id) { index, quality in
+                        let isSelected = configuration.quality == quality
+                        Button {
+                            configuration.quality = quality
+                        } label: {
+                            HStack(spacing: ChopTheme.Spacing.md) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(quality.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(quality.detailSubtitle)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 20, weight: .regular))
+                                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.24))
+                            }
+                            .padding(.horizontal, ChopTheme.Spacing.md)
+                            .frame(minHeight: 52)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if index < ExportQuality.allCases.count - 1 {
+                            Rectangle()
+                                .fill(ChopTheme.Colors.hairline)
+                                .frame(height: ChopTheme.Metrics.hairlineWidth)
+                                .padding(.leading, ChopTheme.Spacing.md)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
+                .background(ChopTheme.Colors.secondarySurface)
+                .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.md, style: .continuous))
             }
 
-            HStack(spacing: ChopTheme.Spacing.sm) {
-                Text("\(Int(resolvedOutputSize.width))×\(Int(resolvedOutputSize.height))")
-                Text("•")
-                Text(configuration.quality.shortLabel)
-                Text("•")
-                Text("Ước tính \(estimatedMegabytesText)")
+            HStack {
+                Text("Đầu ra")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(Int(resolvedOutputSize.width))×\(Int(resolvedOutputSize.height)) · 60fps · \(estimatedMegabytesText)")
+                    .font(.footnote.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.primary)
             }
-            .font(.footnote.monospacedDigit())
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, ChopTheme.Spacing.xs)
+            .padding(.horizontal, ChopTheme.Spacing.md)
+            .padding(.vertical, ChopTheme.Spacing.sm + 2)
+            .background(ChopTheme.Colors.secondarySurface.opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
         }
         .padding(.horizontal, ChopTheme.Spacing.xl)
-        .padding(.top, ChopTheme.Spacing.lg)
+        .padding(.top, ChopTheme.Spacing.md)
         .padding(.bottom, ChopTheme.Spacing.xl)
         .background(ChopTheme.Colors.surface)
-        .presentationDetents([.height(270)])
+        .presentationDetents([.height(420), .medium])
         .presentationDragIndicator(.visible)
     }
 }

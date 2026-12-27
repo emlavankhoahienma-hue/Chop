@@ -134,9 +134,17 @@ enum SubsecondTimestampSorter {
         timestamped.sort { $0.1 < $1.1 }
         if timestamped.count >= 2 {
             for i in 0..<(timestamped.count - 1) {
-                if abs(timestamped[i + 1].1 - timestamped[i].1) < 2.0 {
-                    needed.insert(timestamped[i].0)
-                    needed.insert(timestamped[i + 1].0)
+                let t0 = timestamped[i].1
+                let t1 = timestamped[i + 1].1
+                let delta = abs(t1 - t0)
+                if delta < 2.0 {
+                    // Skip slow EXIF file opens on large bursts when PhotoKit already provides distinct fractional seconds
+                    let t0HasSubsec = abs(t0 - t0.rounded()) > 0.0005
+                    let t1HasSubsec = abs(t1 - t1.rounded()) > 0.0005
+                    if delta < 0.001 || !t0HasSubsec || !t1HasSubsec {
+                        needed.insert(timestamped[i].0)
+                        needed.insert(timestamped[i + 1].0)
+                    }
                 }
             }
         }

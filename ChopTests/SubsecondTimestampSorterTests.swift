@@ -107,6 +107,46 @@ final class SubsecondTimestampSorterTests: XCTestCase {
         XCTAssertEqual(orderedLabels, expected)
     }
 
+    func testDistinctFractionalCreationDatesSkipRedundantExifScan() {
+        let base = 1_766_800_000.0
+        let items = (0..<10).map { i in
+            let ts = base + Double(i) * 0.11 + 0.037
+            return FrameSourceItem(
+                id: "burst_\(i)",
+                kind: .photoAsset(localIdentifier: "id_\(i)"),
+                creationDate: Date(timeIntervalSince1970: ts),
+                exactTimestamp: ts,
+                originalFilename: "IMG_\(i).HEIC",
+                pickerOrderIndex: i,
+                pixelWidth: 3024,
+                pixelHeight: 4032,
+                isBurstMember: true,
+                burstIdentifier: "BURST-UUID-1"
+            )
+        }
+        let needed = SubsecondTimestampSorter.indicesRequiringExtendedExif(items)
+        XCTAssertTrue(needed.isEmpty, "Distinct sub-second burst dates should skip expensive file opens")
+    }
+
+    func testFrameSourceItemCodablePreservesBurstIdentifier() throws {
+        let original = FrameSourceItem(
+            id: "asset_1",
+            kind: .photoAsset(localIdentifier: "asset_1"),
+            creationDate: Date(timeIntervalSince1970: 1_766_800_000.25),
+            exactTimestamp: 1_766_800_000.25,
+            originalFilename: "IMG_0001.HEIC",
+            pickerOrderIndex: 0,
+            pixelWidth: 3024,
+            pixelHeight: 4032,
+            isBurstMember: true,
+            burstIdentifier: "BURST-402"
+        )
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(FrameSourceItem.self, from: data)
+        XCTAssertEqual(decoded.burstIdentifier, "BURST-402")
+        XCTAssertEqual(decoded.localIdentifier, "asset_1")
+    }
+
     private func writeSyntheticJPEG(
         to url: URL,
         dateTimeOriginal: String?,

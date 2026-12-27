@@ -16,6 +16,7 @@ struct FrameSourceItem: Identifiable, Hashable, Codable, Sendable {
     let pixelWidth: Int
     let pixelHeight: Int
     var isBurstMember: Bool
+    var burstIdentifier: String? = nil
 
     var localIdentifier: String? {
         if case let .photoAsset(localIdentifier) = kind {
