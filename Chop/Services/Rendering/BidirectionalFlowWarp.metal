@@ -114,6 +114,8 @@ kernel void bidirectionalWarp(
     float2 fwdFromB = sampleNormalizedFlow(flow01, linSampler, clamp(uv + v10_native, float2(0.0f), float2(1.0f)), invFlowSize, u.flowYSign);
     float e_fbB720 = length((v10_native + fwdFromB) * flowSize) * u.refScale720;
 
+    float magA_px = length(vA * flowSize);
+    float magB_px = length(vB * flowSize);
     float motionPx = length(vBest * flowSize);
     float motionRatio = motionPx / max(1.0f, u.diagonalPixels);
 
@@ -131,21 +133,30 @@ kernel void bidirectionalWarp(
         warpedColor = mix(col0, col1, alpha);
     }
 
-    // Converge to crisp nearest real frame when confidence drops instead of 50/50 ghosting
+    // Converge to crisp nearest real frame when confidence drops instead of 50/50 ghosting;
+    // for single-sided occlusion (moving foreground over slower background), reveal unoccluded background.
     float4 nearestReal = (alpha < 0.5f) ? frameA.sample(linSampler, uv) : frameB.sample(linSampler, uv);
+    bool occludedInBOnly = (magA_px + 3.0f < magB_px) && (magA_px / max(1.0f, u.diagonalPixels) < 0.04f);
+    bool disoccludedInBOnly = (magB_px + 3.0f < magA_px) && (magB_px / max(1.0f, u.diagonalPixels) < 0.04f);
+
+    float4 fallbackColor = nearestReal;
+    if (occludedInBOnly) {
+        fallbackColor = frameA.sample(linSampler, clamp(uv - alpha * vA, float2(0.0f), float2(1.0f)));
+    } else if (disoccludedInBOnly) {
+        fallbackColor = frameB.sample(linSampler, clamp(uv + (1.0f - alpha) * vB, float2(0.0f), float2(1.0f)));
+    }
 
     float4 finalColor;
     if (wConf <= 0.05f) {
-        finalColor = nearestReal;
+        finalColor = fallbackColor;
     } else if (wConf >= 0.99f) {
         finalColor = warpedColor;
     } else {
-        // Attenuate warp displacement smoothly and converge toward nearest real frame
         float2 dampedV = vBest * wConf;
         float2 u0D = clamp(uv - alpha * dampedV, float2(0.0f), float2(1.0f));
         float2 u1D = clamp(uv + (1.0f - alpha) * dampedV, float2(0.0f), float2(1.0f));
         float4 dampedColor = mix(frameA.sample(linSampler, u0D), frameB.sample(linSampler, u1D), alpha);
-        finalColor = mix(nearestReal, dampedColor, wConf);
+        finalColor = mix(fallbackColor, dampedColor, wConf);
     }
 
     finalColor.a = 1.0f;

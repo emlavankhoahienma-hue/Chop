@@ -99,11 +99,11 @@ final class OpticalFlowCoordinateTests: XCTestCase {
                 let inside = (x >= topLeftX && x < topLeftX + size && y >= topLeftY && y < topLeftY + size)
                 let val: UInt8
                 if inside {
-                    // Symmetric 2D texture inside the bright square avoids aperture ambiguity while keeping exact center
+                    // Non-periodic symmetric dome avoids spatial aliasing while keeping exact geometric centroid
                     let dx = abs(Double(x - topLeftX) - Double(size - 1) * 0.5)
                     let dy = abs(Double(y - topLeftY) - Double(size - 1) * 0.5)
-                    let pattern = 205.0 + 35.0 * cos(dx * 0.45) * cos(dy * 0.45)
-                    val = UInt8(max(165, min(245, Int(pattern.rounded()))))
+                    let pattern = 240.0 - 0.9 * (dx + dy)
+                    val = UInt8(max(170, min(245, Int(pattern.rounded()))))
                 } else {
                     val = 20
                 }
