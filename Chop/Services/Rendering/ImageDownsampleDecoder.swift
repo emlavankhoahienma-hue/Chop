@@ -392,7 +392,68 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
             throw ImageDecodeError.thumbnailCreationFailed
         }
 
-        renderCIImageSync(CIImage(cgImage: cgImage), targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer)
+        // Fast thread-safe zero-intermediate path directly into 32BGRA Display P3 CVPixelBuffer
+        if !renderCGImageDirectlyIntoBGRA(cgImage, targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer) {
+            renderCIImageSync(CIImage(cgImage: cgImage), targetSize: targetSize, aspectFill: aspectFill, into: pixelBuffer)
+        }
+    }
+
+    private func renderCGImageDirectlyIntoBGRA(
+        _ cgImage: CGImage,
+        targetSize: CGSize,
+        aspectFill: Bool,
+        into pixelBuffer: CVPixelBuffer
+    ) -> Bool {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else {
+            return false
+        }
+        let dstW = CVPixelBufferGetWidth(pixelBuffer)
+        let dstH = CVPixelBufferGetHeight(pixelBuffer)
+        guard dstW == Int(targetSize.width), dstH == Int(targetSize.height) else {
+            return false
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            return false
+        }
+
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let ctx = CGContext(
+            data: base,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+            space: Self.displayP3ColorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return false
+        }
+
+        let srcW = CGFloat(cgImage.width)
+        let srcH = CGFloat(cgImage.height)
+        let scaleX = targetSize.width / max(1, srcW)
+        let scaleY = targetSize.height / max(1, srcH)
+        let scale = aspectFill ? max(scaleX, scaleY) : min(scaleX, scaleY)
+
+        let drawW = srcW * scale
+        let drawH = srcH * scale
+        let drawX = (targetSize.width - drawW) * 0.5
+        let drawY = (targetSize.height - drawH) * 0.5
+
+        let fillsTarget = aspectFill || (abs(drawW - targetSize.width) < 1.5 && abs(drawH - targetSize.height) < 1.5)
+        if !fillsTarget {
+            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ctx.fill(CGRect(origin: .zero, size: targetSize))
+        }
+
+        ctx.interpolationQuality = abs(scale - 1.0) < 0.005 ? .none : .high
+        ctx.draw(cgImage, in: CGRect(x: drawX, y: drawY, width: drawW, height: drawH))
+        Self.attachDisplayP3ColorSpace(to: pixelBuffer)
+        return true
     }
 
     private func renderCIImageSync(

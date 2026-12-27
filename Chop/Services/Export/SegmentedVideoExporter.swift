@@ -820,8 +820,8 @@ final class SegmentedVideoExporter: @unchecked Sendable {
     }
 }
 
-/// Bounded lookahead producer: decodes photo i+2, reuses 1280px downscaled flow buffer across pairs,
-/// and computes Vision Optical Flow concurrently while AVAssetWriter encodes pair i.
+/// Bounded lookahead producer built on NSCondition (zero DispatchSemaphore deinit traps).
+/// Decodes up to 2 frames concurrently via thread-safe CGContext while overlapping Vision flow and AVAssetWriter encoding.
 private final class BoundedSegmentPrefetcher: @unchecked Sendable {
     private let spec: SegmentEncodingSpec
     private let plan: TimelinePlan
@@ -840,18 +840,26 @@ private final class BoundedSegmentPrefetcher: @unchecked Sendable {
     private let clock: ContinuousClock
 
     private let producerQueue = DispatchQueue(label: "com.chopapp.exporter.prefetch", qos: .userInitiated)
-    private let stateLock = OSAllocatedUnfairLock(initialState: QueueState())
-    private let itemAvailableSem = DispatchSemaphore(value: 0)
-    // Max 1 prepared pair buffered ahead -> keeps total 4K buffers strictly bounded at <= 4
-    private let slotFreeSem = DispatchSemaphore(value: 1)
+    private let decodeQueue = DispatchQueue(label: "com.chopapp.exporter.decode", qos: .userInitiated, attributes: .concurrent)
+    private let condition = NSCondition()
+    // Max 1 prepared pair buffered ahead + 1 in-flight lookahead decode -> strictly <= 4 live 4K buffers
+    private let maxBufferedPairs = 1
 
-    private struct QueueState {
-        var readyPairs: [PreparedPairPayload] = []
-        var trailingHoldBuffer: CVPixelBuffer?
-        var trailingHoldIndex: Int?
-        var terminalError: Error?
-        var producerFinished: Bool = false
-        var stopped: Bool = false
+    private var readyPairs: [PreparedPairPayload] = []
+    private var trailingHoldBuffer: CVPixelBuffer?
+    private var trailingHoldIndex: Int?
+    private var terminalError: Error?
+    private var producerFinished: Bool = false
+    private var stopped: Bool = false
+
+    private final class PendingFrameDecode: @unchecked Sendable {
+        let itemIndex: Int
+        let group = DispatchGroup()
+        let resultLock = OSAllocatedUnfairLock<Result<(CVPixelBuffer, Double), Error>?>(initialState: nil)
+
+        init(itemIndex: Int) {
+            self.itemIndex = itemIndex
+        }
     }
 
     init(
@@ -895,51 +903,84 @@ private final class BoundedSegmentPrefetcher: @unchecked Sendable {
     }
 
     func stop() {
-        stateLock.withLock { state in
-            state.stopped = true
-            state.readyPairs.removeAll()
-            state.trailingHoldBuffer = nil
-        }
-        slotFreeSem.signal()
-        itemAvailableSem.signal()
+        condition.lock()
+        stopped = true
+        readyPairs.removeAll()
+        trailingHoldBuffer = nil
+        condition.broadcast()
+        condition.unlock()
     }
 
     func nextPreparedPair() throws -> PreparedPairPayload? {
-        while true {
-            let immediate: (PreparedPairPayload?, Error?, Bool) = stateLock.withLock { state in
-                if !state.readyPairs.isEmpty {
-                    return (state.readyPairs.removeFirst(), nil, false)
-                }
-                if let err = state.terminalError {
-                    return (nil, err, true)
-                }
-                if state.producerFinished || state.stopped {
-                    return (nil, nil, true)
-                }
-                return (nil, nil, false)
-            }
+        condition.lock()
+        defer { condition.unlock() }
 
-            if let payload = immediate.0 {
-                slotFreeSem.signal()
-                return payload
-            }
-            if let error = immediate.1 {
-                throw error
-            }
-            if immediate.2 {
-                return nil
-            }
-            itemAvailableSem.wait()
+        while readyPairs.isEmpty && terminalError == nil && !producerFinished && !stopped {
+            condition.wait()
         }
+
+        if !readyPairs.isEmpty {
+            let payload = readyPairs.removeFirst()
+            condition.broadcast()
+            return payload
+        }
+        if let err = terminalError {
+            throw err
+        }
+        return nil
     }
 
     func resolveTrailingHoldBuffer(for index: Int) throws -> CVPixelBuffer {
-        if let cached = stateLock.withLock({ state -> CVPixelBuffer? in
-            state.trailingHoldIndex == index ? state.trailingHoldBuffer : nil
-        }) {
+        condition.lock()
+        let cached = (trailingHoldIndex == index) ? trailingHoldBuffer : nil
+        condition.unlock()
+        if let cached {
             return cached
         }
         return try decodeItemSync(at: index)
+    }
+
+    private func isStoppedFlag() -> Bool {
+        condition.lock()
+        let flag = stopped
+        condition.unlock()
+        return flag
+    }
+
+    private func launchAsyncDecode(itemIndex: Int) -> PendingFrameDecode {
+        let task = PendingFrameDecode(itemIndex: itemIndex)
+        task.group.enter()
+        decodeQueue.async { [self] in
+            defer { task.group.leave() }
+            if self.isStoppedFlag() || self.isCancelledCheck() {
+                task.resultLock.withLock { $0 = .failure(SegmentedExportError.cancelled) }
+                return
+            }
+            let t0 = self.clock.now
+            do {
+                let buf = try self.decodeItemSync(at: itemIndex)
+                let ms = SegmentedVideoExporter.elapsedMs(from: t0, to: self.clock.now)
+                task.resultLock.withLock { $0 = .success((buf, ms)) }
+            } catch {
+                task.resultLock.withLock { $0 = .failure(error) }
+            }
+        }
+        return task
+    }
+
+    private func collectPendingDecode(_ pending: PendingFrameDecode) throws -> (CVPixelBuffer, Double) {
+        let waitStart = clock.now
+        pending.group.wait()
+        let waitMs = SegmentedVideoExporter.elapsedMs(from: waitStart, to: clock.now)
+        guard let result = pending.resultLock.withLock({ $0 }) else {
+            throw SegmentedExportError.cancelled
+        }
+        switch result {
+        case let .success((buf, _)):
+            return (buf, waitMs)
+        case let .failure(err):
+            throw err
+        }
     }
 
     private func runProducerLoop() {
@@ -949,13 +990,23 @@ private final class BoundedSegmentPrefetcher: @unchecked Sendable {
         var prevTargetIdx: Int = -1
         var prevTargetBuf: CVPixelBuffer?
         var prevTargetFlowBuf: CVPixelBuffer?
+        var pendingDecode: PendingFrameDecode?
+
+        defer {
+            pendingDecode?.group.wait()
+            pendingDecode = nil
+        }
 
         do {
             for pairIndex in spec.startPairIndex..<spec.endPairIndexExclusive {
-                slotFreeSem.wait()
+                condition.lock()
+                while readyPairs.count >= maxBufferedPairs && !stopped {
+                    condition.wait()
+                }
+                let shouldStop = stopped
+                condition.unlock()
 
-                let isStopped = stateLock.withLock { $0.stopped }
-                if isStopped || isCancelledCheck() {
+                if shouldStop || isCancelledCheck() {
                     throw SegmentedExportError.cancelled
                 }
                 try gate.checkPermitted()
@@ -963,40 +1014,115 @@ private final class BoundedSegmentPrefetcher: @unchecked Sendable {
                 let pair = plan.pairs[pairIndex]
                 let specs = plan.frameSpecsForPair(at: pairIndex)
                 let needsFlow = useSmoothing && flowEngine != nil && specs.contains { !$0.isExactSourceFrame }
+                let allowParallelDecode = thermalGuard.policy(for: quality).maxConcurrentDecodes >= 2
 
                 var pairDecodeMs: Double = 0
                 var pairFlowMs: Double = 0
 
                 let srcBuf: CVPixelBuffer
                 var srcFlowBuf: CVPixelBuffer?
-
-                // Reuse previous target buffer AND its already-downscaled 1280px flow buffer
-                if prevTargetIdx == pair.sourceIndex, let reused = prevTargetBuf {
-                    srcBuf = reused
-                    srcFlowBuf = prevTargetFlowBuf
-                } else if prevSourceIdx == pair.sourceIndex, let reused = prevSourceBuf {
-                    srcBuf = reused
-                    srcFlowBuf = prevSourceFlowBuf
-                } else {
-                    let t0 = clock.now
-                    srcBuf = try decodeItemSync(at: pair.sourceIndex)
-                    pairDecodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
-                    srcFlowBuf = nil
-                }
-
                 let dstBuf: CVPixelBuffer
                 var dstFlowBuf: CVPixelBuffer?
-                if prevTargetIdx == pair.targetIndex, let reused = prevTargetBuf {
-                    dstBuf = reused
-                    dstFlowBuf = prevTargetFlowBuf
-                } else if prevSourceIdx == pair.targetIndex, let reused = prevSourceBuf {
-                    dstBuf = reused
-                    dstFlowBuf = prevSourceFlowBuf
-                } else {
-                    let t0 = clock.now
-                    dstBuf = try decodeItemSync(at: pair.targetIndex)
-                    pairDecodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
+
+                // Resolve source & target (decoding both concurrently when neither is cached)
+                let cachedSrc: (CVPixelBuffer, CVPixelBuffer?)? = {
+                    if prevTargetIdx == pair.sourceIndex, let b = prevTargetBuf {
+                        return (b, prevTargetFlowBuf)
+                    }
+                    if prevSourceIdx == pair.sourceIndex, let b = prevSourceBuf {
+                        return (b, prevSourceFlowBuf)
+                    }
+                    return nil
+                }()
+
+                let cachedDst: (CVPixelBuffer, CVPixelBuffer?)? = {
+                    if prevTargetIdx == pair.targetIndex, let b = prevTargetBuf {
+                        return (b, prevTargetFlowBuf)
+                    }
+                    if prevSourceIdx == pair.targetIndex, let b = prevSourceBuf {
+                        return (b, prevSourceFlowBuf)
+                    }
+                    return nil
+                }()
+
+                // Lookahead index for pairIndex + 1 to overlap decode with current pair's decode or flow
+                let nextLookaheadIdx: Int? = {
+                    guard allowParallelDecode, pairIndex + 1 < spec.endPairIndexExclusive else { return nil }
+                    let candidate = plan.pairs[pairIndex + 1].targetIndex
+                    guard candidate != pair.sourceIndex, candidate != pair.targetIndex else { return nil }
+                    return candidate
+                }()
+
+                // Discard any stale lookahead whose index isn't needed for this pair
+                if let stale = pendingDecode, stale.itemIndex != pair.sourceIndex && stale.itemIndex != pair.targetIndex {
+                    stale.group.wait()
+                    pendingDecode = nil
+                }
+
+                if let src = cachedSrc, let dst = cachedDst {
+                    srcBuf = src.0
+                    srcFlowBuf = src.1
+                    dstBuf = dst.0
+                    dstFlowBuf = dst.1
+                } else if cachedSrc == nil && cachedDst == nil && pair.sourceIndex != pair.targetIndex && allowParallelDecode {
+                    // Cold start: decode both source and target simultaneously on 2 cores
+                    let tBatch = clock.now
+                    let dstTask = launchAsyncDecode(itemIndex: pair.targetIndex)
+                    do {
+                        srcBuf = try decodeItemSync(at: pair.sourceIndex)
+                    } catch {
+                        dstTask.group.wait()
+                        throw error
+                    }
+                    srcFlowBuf = nil
+                    let (decodedDst, _) = try collectPendingDecode(dstTask)
+                    dstBuf = decodedDst
                     dstFlowBuf = nil
+                    pairDecodeMs += SegmentedVideoExporter.elapsedMs(from: tBatch, to: clock.now)
+                } else {
+                    if let src = cachedSrc {
+                        srcBuf = src.0
+                        srcFlowBuf = src.1
+                    } else if let pending = pendingDecode, pending.itemIndex == pair.sourceIndex {
+                        pendingDecode = nil
+                        let (buf, waitMs) = try collectPendingDecode(pending)
+                        srcBuf = buf
+                        srcFlowBuf = nil
+                        pairDecodeMs += waitMs
+                    } else {
+                        let t0 = clock.now
+                        srcBuf = try decodeItemSync(at: pair.sourceIndex)
+                        srcFlowBuf = nil
+                        pairDecodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
+                    }
+
+                    if let dst = cachedDst {
+                        dstBuf = dst.0
+                        dstFlowBuf = dst.1
+                    } else if pair.targetIndex == pair.sourceIndex {
+                        dstBuf = srcBuf
+                        dstFlowBuf = srcFlowBuf
+                    } else if let pending = pendingDecode, pending.itemIndex == pair.targetIndex {
+                        pendingDecode = nil
+                        let (buf, waitMs) = try collectPendingDecode(pending)
+                        dstBuf = buf
+                        dstFlowBuf = nil
+                        pairDecodeMs += waitMs
+                    } else {
+                        // Overlap decoding pair's target with lookahead decode of pair+1's target (2-worker concurrency)
+                        if let lookahead = nextLookaheadIdx, pendingDecode == nil && !needsFlow {
+                            pendingDecode = launchAsyncDecode(itemIndex: lookahead)
+                        }
+                        let t0 = clock.now
+                        dstBuf = try decodeItemSync(at: pair.targetIndex)
+                        dstFlowBuf = nil
+                        pairDecodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
+                    }
+                }
+
+                // Overlap next pair's decode with Vision Optical Flow (smooth) or AVAssetWriter encoding (raw)
+                if let lookahead = nextLookaheadIdx, pendingDecode == nil {
+                    pendingDecode = launchAsyncDecode(itemIndex: lookahead)
                 }
 
                 var flowResult: OpticalFlowPairResult?
@@ -1043,34 +1169,33 @@ private final class BoundedSegmentPrefetcher: @unchecked Sendable {
                     flowMs: pairFlowMs
                 )
 
-                stateLock.withLock { state in
-                    if !state.stopped {
-                        state.readyPairs.append(payload)
-                    }
+                condition.lock()
+                if !stopped {
+                    readyPairs.append(payload)
                 }
-                itemAvailableSem.signal()
+                condition.broadcast()
+                condition.unlock()
             }
 
-            // Retain trailing hold buffer if it matches our last decoded target so we don't re-decode it
             if spec.includeTrailingHold, let holdIdx = plan.trailingHoldIndex {
                 if holdIdx == prevTargetIdx, let reused = prevTargetBuf {
-                    stateLock.withLock { state in
-                        state.trailingHoldIndex = holdIdx
-                        state.trailingHoldBuffer = reused
-                    }
+                    condition.lock()
+                    trailingHoldIndex = holdIdx
+                    trailingHoldBuffer = reused
+                    condition.unlock()
                 }
             }
 
-            stateLock.withLock { state in
-                state.producerFinished = true
-            }
-            itemAvailableSem.signal()
+            condition.lock()
+            producerFinished = true
+            condition.broadcast()
+            condition.unlock()
         } catch {
-            stateLock.withLock { state in
-                state.terminalError = error
-                state.producerFinished = true
-            }
-            itemAvailableSem.signal()
+            condition.lock()
+            terminalError = error
+            producerFinished = true
+            condition.broadcast()
+            condition.unlock()
         }
     }
 
@@ -1244,6 +1369,7 @@ private final class SegmentPullState: @unchecked Sendable {
                         }
                         currentPairIndex += 1
                         activePayload = nil
+                        flowEngine?.flushTextureCache()
                         onPairFinished(currentPairIndex, elapsed)
                     }
 
@@ -1321,7 +1447,8 @@ private final class SegmentPullState: @unchecked Sendable {
                 frameB: payload.targetBuffer,
                 flowResult: flowResult,
                 alpha: frameSpec.alpha,
-                into: staging
+                into: staging,
+                flushTextureCache: false
             )
             decoder.renderPixelBuffer(staging, to: outBuffer)
         } else {
@@ -1330,7 +1457,8 @@ private final class SegmentPullState: @unchecked Sendable {
                 frameB: payload.targetBuffer,
                 flowResult: flowResult,
                 alpha: frameSpec.alpha,
-                into: outBuffer
+                into: outBuffer,
+                flushTextureCache: false
             )
         }
         timings.metalWarpMs += SegmentedVideoExporter.elapsedMs(from: warpStart, to: clock.now)

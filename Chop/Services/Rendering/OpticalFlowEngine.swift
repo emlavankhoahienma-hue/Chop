@@ -2,6 +2,7 @@ import Foundation
 import CoreVideo
 import Metal
 import Vision
+import os
 
 struct FlowWarpUniforms {
     var alpha: Float
@@ -48,6 +49,7 @@ final class OpticalFlowEngine: @unchecked Sendable {
 
     // Vision VNGenerateOpticalFlowRequest returns top-left image-space pixel shifts (+dx right, +dy down)
     static let flowYAxisSign: Float = 1.0
+    private static let rev2SupportedLock = OSAllocatedUnfairLock(initialState: true)
 
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
@@ -185,7 +187,8 @@ final class OpticalFlowEngine: @unchecked Sendable {
         frameB: CVPixelBuffer,
         flowResult: OpticalFlowPairResult,
         alpha: Float,
-        into outputPixelBuffer: CVPixelBuffer
+        into outputPixelBuffer: CVPixelBuffer,
+        flushTextureCache: Bool = true
     ) throws {
         try gate.checkPermitted()
 
@@ -266,8 +269,14 @@ final class OpticalFlowEngine: @unchecked Sendable {
             }
 
             ImageDownsampleDecoder.attachDisplayP3ColorSpace(to: outputPixelBuffer)
-            CVMetalTextureCacheFlush(textureCache, 0)
+            if flushTextureCache {
+                CVMetalTextureCacheFlush(textureCache, 0)
+            }
         }
+    }
+
+    func flushTextureCache() {
+        CVMetalTextureCacheFlush(textureCache, 0)
     }
 
     func flushCaches() {
@@ -316,12 +325,17 @@ final class OpticalFlowEngine: @unchecked Sendable {
             return observation.pixelBuffer
         }
 
-        // Prefer ML Revision 2 on real devices; fall back to Revision 1 if Espresso weights are absent (e.g. iOS Simulator)
-        do {
-            return try execute(revision: VNGenerateOpticalFlowRequestRevision2)
-        } catch {
-            return try execute(revision: VNGenerateOpticalFlowRequestRevision1)
+        // Prefer ML Revision 2 on real devices; cache fallback to Revision 1 if Espresso weights are absent (e.g. Simulator)
+        if Self.rev2SupportedLock.withLock({ $0 }) {
+            do {
+                return try execute(revision: VNGenerateOpticalFlowRequestRevision2)
+            } catch {
+                let fallback = try execute(revision: VNGenerateOpticalFlowRequestRevision1)
+                Self.rev2SupportedLock.withLock { $0 = false }
+                return fallback
+            }
         }
+        return try execute(revision: VNGenerateOpticalFlowRequestRevision1)
     }
 
     private func ensureFlowInputPool(width: Int, height: Int) throws -> PixelBufferPoolBox {

@@ -8,6 +8,7 @@ import os
 final class BoundedMemoryExportTests: XCTestCase {
 
     func testExportEighty48MPReferencesKeepsPhysicalFootprintUnder420MBAndCleansUp() async throws {
+        CheckpointStore.clearAllExportCheckpoints()
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("Chop48MPTest_\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
