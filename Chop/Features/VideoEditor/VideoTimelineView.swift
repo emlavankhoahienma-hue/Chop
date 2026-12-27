@@ -183,18 +183,21 @@ struct VideoTimelineView: View {
         ZStack {
             ChopTheme.Colors.previewCanvas
 
-            Color.clear
-                .aspectRatio(stageAspectRatio, contentMode: .fit)
-                .overlay {
-                    VideoPlayerSurface(player: player)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
-                .padding(.horizontal, ChopTheme.Spacing.md)
-                .padding(.vertical, ChopTheme.Spacing.sm)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    togglePlayback()
-                }
+            GeometryReader { geo in
+                let availW = max(1, geo.size.width - ChopTheme.Spacing.md * 2)
+                let availH = max(1, geo.size.height - ChopTheme.Spacing.sm * 2)
+                let ratio = stageAspectRatio
+                let fitW = min(availW, availH * ratio)
+                let fitH = fitW / ratio
+
+                VideoPlayerSurface(player: player, cornerRadius: ChopTheme.Radius.sm)
+                    .frame(width: fitW, height: fitH)
+                    .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        togglePlayback()
+                    }
+            }
 
             if isRebuildingPlayer {
                 ProgressView()
@@ -599,7 +602,11 @@ struct VideoTimelineView: View {
                     removeTimeObserver()
                     player.replaceCurrentItem(with: item)
                     installTimeObserver()
-                    seek(toSeconds: min(seconds, built.totalDuration.seconds))
+                    let clamped = min(seconds, built.totalDuration.seconds)
+                    currentTimeSeconds = max(0, clamped)
+                    if clamped > 0.01 {
+                        seek(toSeconds: clamped)
+                    }
                     isRebuildingPlayer = false
                 }
             } catch {
@@ -694,26 +701,50 @@ struct VideoTimelineView: View {
 
 private struct VideoPlayerSurface: UIViewRepresentable {
     let player: AVPlayer
+    let cornerRadius: CGFloat
 
-    func makeUIView(context: Context) -> PlayerLayerView {
-        let view = PlayerLayerView()
-        view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspect
-        view.backgroundColor = .clear
+    func makeUIView(context: Context) -> PlayerContainerView {
+        let view = PlayerContainerView()
+        view.configure(player: player, cornerRadius: cornerRadius)
         return view
     }
 
-    func updateUIView(_ uiView: PlayerLayerView, context: Context) {
-        uiView.playerLayer.player = player
+    func updateUIView(_ uiView: PlayerContainerView, context: Context) {
+        uiView.configure(player: player, cornerRadius: cornerRadius)
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PlayerLayerView, context: Context) -> CGSize? {
-        proposal.replacingUnspecifiedDimensions()
-    }
+    final class PlayerContainerView: UIView {
+        let playerLayer = AVPlayerLayer()
 
-    final class PlayerLayerView: UIView {
-        override static var layerClass: AnyClass { AVPlayerLayer.self }
-        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            layer.masksToBounds = true
+            layer.cornerCurve = .continuous
+            playerLayer.videoGravity = .resizeAspect
+            layer.addSublayer(playerLayer)
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        func configure(player: AVPlayer, cornerRadius: CGFloat) {
+            if playerLayer.player !== player {
+                playerLayer.player = player
+            }
+            if layer.cornerRadius != cornerRadius {
+                layer.cornerRadius = cornerRadius
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            playerLayer.frame = bounds
+            CATransaction.commit()
+        }
     }
 }
 

@@ -176,6 +176,60 @@ final class VideoTimelineEditorTests: XCTestCase {
         XCTAssertEqual(origClip3Check.sourceDuration.seconds, 1.0, accuracy: 0.08, "Original video file must never be mutated")
     }
 
+    func testNon16Aligned540x720ClipRendersEdgeToEdgeWithoutBlackLetterboxBars() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("ChopTimelineAspect_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let clipURL = workDir.appendingPathComponent("portrait_540x720.mov")
+        try await Self.writeSyntheticVideo(
+            to: clipURL,
+            width: 540,
+            height: 720,
+            fps: 30,
+            durationSeconds: 1.0,
+            preferredTransform: .identity,
+            audioFrequencyHz: nil
+        )
+
+        let item = try await VideoTimelineEngine.inspectClip(at: clipURL)
+        let built = try await VideoTimelineEngine.buildComposition(clips: [item], audioTrackConfig: nil)
+        XCTAssertEqual(built.renderSize.width, 528)
+        XCTAssertEqual(built.renderSize.height, 704)
+
+        let gen = AVAssetImageGenerator(asset: built.composition)
+        gen.videoComposition = built.videoComposition
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        let cg = try await gen.image(at: .zero).image
+        XCTAssertEqual(cg.width, 528)
+        XCTAssertEqual(cg.height, 704)
+
+        // Verify top edge (y=4) and bottom edge (y=699) are painted (not black letterbox bars)
+        let bytesPerRow = cg.width * 4
+        var rgba = [UInt8](repeating: 0, count: bytesPerRow * cg.height)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        rgba.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress,
+               let ctx = CGContext(
+                data: base,
+                width: cg.width,
+                height: cg.height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+               ) {
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            }
+        }
+        let topR = rgba[(4 * cg.width + cg.width / 2) * 4]
+        let botR = rgba[(699 * cg.width + cg.width / 2) * 4]
+        XCTAssertGreaterThan(Int(topR), 100, "Top edge must contain video pixels without black bar")
+        XCTAssertGreaterThan(Int(botR), 100, "Bottom edge must contain video pixels without black bar")
+    }
+
     private static func writeSyntheticVideo(
         to url: URL,
         width: Int,
