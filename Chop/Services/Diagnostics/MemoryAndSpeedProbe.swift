@@ -80,7 +80,7 @@ enum MemoryAndSpeedProbe {
         }
     }
 
-    /// Generates a synthetic 48MP (8064x6048) Display P3 HEIC/JPEG file with fine texture and moving shapes.
+    /// Generates a synthetic 48MP (8064x6048) Display P3 HEIC/JPEG file using mmap so OS reclaims the buffer immediately.
     static func writeSynthetic48MPImageSync(
         to url: URL,
         shiftX: Int,
@@ -89,20 +89,28 @@ enum MemoryAndSpeedProbe {
         height: Int = 6048
     ) throws {
         try autoreleasepool {
+            let bytesPerRow = width * 4
+            let byteCount = bytesPerRow * height
+            guard let rawPtr = mmap(nil, byteCount, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+                  rawPtr != MAP_FAILED else {
+                throw ImageDecodeError.pixelBufferAllocationFailed
+            }
+            let region = MappedRegionBox(ptr: rawPtr, length: byteCount)
+
             let colorSpace = ImageDownsampleDecoder.displayP3ColorSpace
+            let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
             guard let ctx = CGContext(
-                data: nil,
+                data: region.ptr,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
-                bytesPerRow: width * 4,
+                bytesPerRow: bytesPerRow,
                 space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                bitmapInfo: bitmapInfo
             ) else {
                 throw ImageDecodeError.pixelBufferAllocationFailed
             }
 
-            // Neutral flat textured backdrop + crisp moving shapes
             ctx.setFillColor(red: 0.14, green: 0.16, blue: 0.20, alpha: 1.0)
             ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
 
@@ -132,7 +140,34 @@ enum MemoryAndSpeedProbe {
                 height: 900.0 * sy
             ))
 
-            guard let cgImage = ctx.makeImage() else {
+            let retainedBox = Unmanaged.passRetained(region).toOpaque()
+            guard let provider = CGDataProvider(
+                dataInfo: retainedBox,
+                data: region.ptr,
+                size: region.length,
+                releaseData: { info, _, _ in
+                    if let info {
+                        Unmanaged<MappedRegionBox>.fromOpaque(info).release()
+                    }
+                }
+            ) else {
+                Unmanaged<MappedRegionBox>.fromOpaque(retainedBox).release()
+                throw ImageDecodeError.thumbnailCreationFailed
+            }
+
+            guard let cgImage = CGImage(
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: false,
+                    intent: .defaultIntent
+                  ) else {
                 throw ImageDecodeError.thumbnailCreationFailed
             }
 
@@ -272,6 +307,20 @@ enum MemoryAndSpeedProbe {
             outputWidth: output.outputWidth,
             outputHeight: output.outputHeight
         )
+    }
+}
+
+private final class MappedRegionBox {
+    let ptr: UnsafeMutableRawPointer
+    let length: Int
+
+    init(ptr: UnsafeMutableRawPointer, length: Int) {
+        self.ptr = ptr
+        self.length = length
+    }
+
+    deinit {
+        munmap(ptr, length)
     }
 }
 

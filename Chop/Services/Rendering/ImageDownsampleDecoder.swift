@@ -86,18 +86,22 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
     let metalDevice: MTLDevice?
     let ciContext: CIContext
 
-    init(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
+    init(device: MTLDevice? = MTLCreateSystemDefaultDevice(), use16BitWorkingFormat: Bool = false) {
         self.metalDevice = device
         let options: [CIContextOption: Any] = [
             .workingColorSpace: Self.displayP3ColorSpace,
             .cacheIntermediates: false,
-            .workingFormat: CIFormat.RGBAh
+            .workingFormat: use16BitWorkingFormat ? CIFormat.RGBAh : CIFormat.RGBA8
         ]
         if let device {
             self.ciContext = CIContext(mtlDevice: device, options: options)
         } else {
             self.ciContext = CIContext(options: options)
         }
+    }
+
+    func clearCaches() {
+        ciContext.clearCaches()
     }
 
     static func attachDisplayP3ColorSpace(to pixelBuffer: CVPixelBuffer) {

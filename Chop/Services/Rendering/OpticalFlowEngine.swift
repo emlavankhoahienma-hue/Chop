@@ -284,18 +284,15 @@ final class OpticalFlowEngine: @unchecked Sendable {
         to target: CVPixelBuffer,
         accuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy
     ) throws -> CVPixelBuffer {
-        func execute(cpuOnly: Bool) throws -> CVPixelBuffer {
+        func execute(revision: Int) throws -> CVPixelBuffer {
             let request = VNGenerateOpticalFlowRequest(
                 targetedCVPixelBuffer: target,
                 orientation: .up,
                 options: [:]
             )
-            request.revision = VNGenerateOpticalFlowRequestRevision2
+            request.revision = revision
             request.computationAccuracy = accuracy
             request.outputPixelFormat = kCVPixelFormatType_TwoComponent16Half
-            if cpuOnly {
-                request.usesCPUOnly = true
-            }
 
             let handler = VNImageRequestHandler(cvPixelBuffer: source, orientation: .up, options: [:])
             try handler.perform([request])
@@ -306,15 +303,12 @@ final class OpticalFlowEngine: @unchecked Sendable {
             return observation.pixelBuffer
         }
 
-        #if targetEnvironment(simulator)
+        // Prefer ML Revision 2 on real devices; fall back to Revision 1 if Espresso weights are absent (e.g. iOS Simulator)
         do {
-            return try execute(cpuOnly: false)
+            return try execute(revision: VNGenerateOpticalFlowRequestRevision2)
         } catch {
-            return try execute(cpuOnly: true)
+            return try execute(revision: VNGenerateOpticalFlowRequestRevision1)
         }
-        #else
-        return try execute(cpuOnly: false)
-        #endif
     }
 
     private func ensureFlowInputPool(width: Int, height: Int) throws -> PixelBufferPoolBox {

@@ -2,6 +2,7 @@ import XCTest
 import AVFoundation
 import CoreMedia
 import CoreVideo
+import os
 @testable import Chop
 
 final class BoundedMemoryExportTests: XCTestCase {
@@ -48,8 +49,8 @@ final class BoundedMemoryExportTests: XCTestCase {
         config.trimEndIndex = items.count - 1
         config.preserveOriginalCreationDate = true
 
-        let peakLock = NSLock()
-        var peakFootprintMB = MemoryAndSpeedProbe.currentFootprintMB()
+        let beforeExportMB = MemoryAndSpeedProbe.currentFootprintMB()
+        let peakLock = OSAllocatedUnfairLock<Double>(initialState: beforeExportMB)
 
         let exporter = SegmentedVideoExporter()
         let output = try await exporter.export(
@@ -58,20 +59,20 @@ final class BoundedMemoryExportTests: XCTestCase {
             resumeCheckpoint: nil,
             onProgress: { _ in
                 let mb = MemoryAndSpeedProbe.currentFootprintMB()
-                peakLock.lock()
-                if mb > peakFootprintMB { peakFootprintMB = mb }
-                peakLock.unlock()
+                peakLock.withLock { peak in
+                    if mb > peak { peak = mb }
+                }
             }
         )
         defer { try? fm.removeItem(at: output.videoURL) }
 
         let finalSample = MemoryAndSpeedProbe.currentFootprintMB()
-        peakLock.lock()
-        if finalSample > peakFootprintMB { peakFootprintMB = finalSample }
-        let recordedPeakMB = peakFootprintMB
-        peakLock.unlock()
+        let recordedPeakMB = peakLock.withLock { peak -> Double in
+            if finalSample > peak { peak = finalSample }
+            return peak
+        }
 
-        print("BoundedMemoryExportTests peak phys_footprint = \(String(format: "%.1f", recordedPeakMB)) MB")
+        print("BoundedMemoryExportTests before=\(String(format: "%.1f", beforeExportMB)) MB, peak=\(String(format: "%.1f", recordedPeakMB)) MB, after=\(String(format: "%.1f", finalSample)) MB")
         XCTAssertLessThan(recordedPeakMB, 420.0, "Peak phys_footprint \(recordedPeakMB) MB exceeded 420 MB ceiling")
 
         let meta = try await PhotoLibrarySaver.inspectExportedVideo(at: output.videoURL)
@@ -130,8 +131,7 @@ final class BoundedMemoryExportTests: XCTestCase {
 
         let expectedPlan = try TimelineSequenceBuilder.build(items: items, configuration: config, forExport: true)
 
-        let triggeredLock = NSLock()
-        var triggeredBackground = false
+        let triggeredLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
         let exporter1 = SegmentedVideoExporter()
         var savedCheckpoint: ExportCheckpoint?
@@ -142,10 +142,11 @@ final class BoundedMemoryExportTests: XCTestCase {
                 configuration: config,
                 resumeCheckpoint: nil,
                 onProgress: { update in
-                    triggeredLock.lock()
-                    let shouldTrigger = !triggeredBackground && update.completedPairs >= 55
-                    if shouldTrigger { triggeredBackground = true }
-                    triggeredLock.unlock()
+                    let shouldTrigger = triggeredLock.withLock { triggered -> Bool in
+                        guard !triggered && update.completedPairs >= 55 else { return false }
+                        triggered = true
+                        return true
+                    }
 
                     if shouldTrigger {
                         GPUExecutionGate.shared.handleDidEnterBackground()

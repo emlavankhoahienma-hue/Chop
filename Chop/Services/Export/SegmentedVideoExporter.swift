@@ -60,18 +60,18 @@ private struct SegmentEncodingSpec {
 final class SegmentedVideoExporter: @unchecked Sendable {
     static let pairsPerSegment: Int = 25
 
-    private let decoder: ImageDownsampleDecoder
+    private let decoderOverride: ImageDownsampleDecoder?
     private let gate: GPUExecutionGate
     private let thermalGuard: DiskAndThermalGuard
 
     private let cancelLock = OSAllocatedUnfairLock(initialState: false)
 
     init(
-        decoder: ImageDownsampleDecoder = ImageDownsampleDecoder(),
+        decoder: ImageDownsampleDecoder? = nil,
         gate: GPUExecutionGate = .shared,
         thermalGuard: DiskAndThermalGuard = .shared
     ) {
-        self.decoder = decoder
+        self.decoderOverride = decoder
         self.gate = gate
         self.thermalGuard = thermalGuard
     }
@@ -120,8 +120,9 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             return items[firstIdx].creationDate
         }()
 
+        let activeDecoder = decoderOverride ?? ImageDownsampleDecoder(use16BitWorkingFormat: configuration.quality.is10Bit)
         let assetCache = BurstLibraryService.shared.fetchExistingAssets(for: items)
-        let flowEngine = configuration.smoothInterpolation ? (try? OpticalFlowEngine(decoder: decoder, gate: gate)) : nil
+        let flowEngine = configuration.smoothInterpolation ? (try? OpticalFlowEngine(decoder: activeDecoder, gate: gate)) : nil
 
         let totalPairs = plan.pairs.count
         var nextPairIndex = resumeCheckpoint?.nextPairIndex ?? 0
@@ -169,9 +170,10 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                 }
             }
             flowEngine?.flushCaches()
+            activeDecoder.clearCaches()
         }
 
-        let sourcePoolCapacity = configuration.quality.is10Bit ? 3 : 4
+        let sourcePoolCapacity = 3
         var sourcePool = try PixelBufferPoolBox(
             width: resolvedWidth,
             height: resolvedHeight,
@@ -247,6 +249,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                     plan: plan,
                     items: items,
                     assetCache: assetCache,
+                    decoder: activeDecoder,
                     configuration: configuration,
                     writer: writer,
                     videoInput: videoInput,
@@ -286,6 +289,10 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                 segmentCounter += 1
                 nextPairIndex = segEnd
                 writtenFrames += segmentFrames
+
+                sourcePool.flush()
+                flowEngine?.flushCaches()
+                activeDecoder.clearCaches()
 
                 let checkpoint = ExportCheckpoint(
                     jobID: jobID,
@@ -390,6 +397,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         plan: TimelinePlan,
         items: [FrameSourceItem],
         assetCache: [String: PHAsset],
+        decoder: ImageDownsampleDecoder,
         configuration: ExportConfiguration,
         writer: AVAssetWriter,
         videoInput: AVAssetWriterInput,
@@ -416,7 +424,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                 plan: plan,
                 items: items,
                 assetCache: assetCache,
-                decoder: self.decoder,
+                decoder: decoder,
                 sourcePool: sourcePool,
                 warpStagingBuffer: warpStagingBuffer,
                 flowEngine: flowEngine,
@@ -548,7 +556,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                     AVVideoAverageBitRateKey: quality.targetBitrate,
                     AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String,
                     AVVideoMaxKeyFrameIntervalKey: quality.maxKeyFrameInterval,
-                    AVVideoExpectedSourceFrameRateKey: TimelinePlan.fps
+                    AVVideoAllowFrameReorderingKey: false
                 ]
             ]
             list.append((main10Settings, makePixelAttrs(format: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange), true))
@@ -563,7 +571,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                 AVVideoAverageBitRateKey: quality.targetBitrate,
                 AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main_AutoLevel as String,
                 AVVideoMaxKeyFrameIntervalKey: quality.maxKeyFrameInterval,
-                AVVideoExpectedSourceFrameRateKey: TimelinePlan.fps
+                AVVideoAllowFrameReorderingKey: false
             ]
         ]
         list.append((main8Settings, makePixelAttrs(format: kCVPixelFormatType_32BGRA), false))
@@ -577,7 +585,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: min(quality.targetBitrate, 50_000_000),
                 AVVideoMaxKeyFrameIntervalKey: quality.maxKeyFrameInterval,
-                AVVideoExpectedSourceFrameRateKey: TimelinePlan.fps
+                AVVideoAllowFrameReorderingKey: false
             ]
         ]
         list.append((simH264Settings, makePixelAttrs(format: kCVPixelFormatType_32BGRA), false))
@@ -759,54 +767,57 @@ private final class SegmentPullState: @unchecked Sendable {
         adaptor: AVAssetWriterInputPixelBufferAdaptor
     ) throws -> Bool {
         while videoInput.isReadyForMoreMediaData {
-            if isCancelledCheck() {
-                throw SegmentedExportError.cancelled
-            }
-            try gate.checkPermitted()
-
-            // Emit normal pairs in this segment
-            if currentPairIndex < spec.endPairIndexExclusive {
-                if currentSpecCursor >= currentPairSpecs.count {
-                    try preparePair(at: currentPairIndex)
+            let segmentDone: Bool = try autoreleasepool {
+                if isCancelledCheck() {
+                    throw SegmentedExportError.cancelled
                 }
+                try gate.checkPermitted()
 
-                let frameSpec = currentPairSpecs[currentSpecCursor]
-                try appendSingleFrame(frameSpec: frameSpec, adaptor: adaptor)
-                currentSpecCursor += 1
-
-                if currentSpecCursor >= currentPairSpecs.count {
-                    let elapsed: Double
-                    if let start = pairStartInstant {
-                        let d = start.duration(to: clock.now)
-                        elapsed = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
-                    } else {
-                        elapsed = 0.1
+                if currentPairIndex < spec.endPairIndexExclusive {
+                    if currentSpecCursor >= currentPairSpecs.count {
+                        try preparePair(at: currentPairIndex)
                     }
-                    currentPairIndex += 1
-                    currentFlowResult = nil
-                    onPairFinished(currentPairIndex, elapsed)
+
+                    let frameSpec = currentPairSpecs[currentSpecCursor]
+                    try appendSingleFrame(frameSpec: frameSpec, adaptor: adaptor)
+                    currentSpecCursor += 1
+
+                    if currentSpecCursor >= currentPairSpecs.count {
+                        let elapsed: Double
+                        if let start = pairStartInstant {
+                            let d = start.duration(to: clock.now)
+                            elapsed = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+                        } else {
+                            elapsed = 0.1
+                        }
+                        currentPairIndex += 1
+                        currentFlowResult = nil
+                        onPairFinished(currentPairIndex, elapsed)
+                    }
+
+                    let policy = thermalGuard.policy(for: quality)
+                    if policy.cooldownMillisecondsEvery5Frames > 0 && (segmentWrittenFrames % 5 == 0) {
+                        Thread.sleep(forTimeInterval: Double(policy.cooldownMillisecondsEvery5Frames) / 1000.0)
+                    }
+                    return false
                 }
 
-                let policy = thermalGuard.policy(for: quality)
-                if policy.cooldownMillisecondsEvery5Frames > 0 && (segmentWrittenFrames % 5 == 0) {
-                    Thread.sleep(forTimeInterval: Double(policy.cooldownMillisecondsEvery5Frames) / 1000.0)
+                if trailingHoldRemaining > 0, let holdIndex = plan.trailingHoldIndex {
+                    let holdBuffer = try ensureBuffer(forItemIndex: holdIndex)
+                    try appendExactBuffer(holdBuffer, adaptor: adaptor)
+                    trailingHoldRemaining -= 1
+                    return false
                 }
-                continue
+
+                currentSourceBuffer = nil
+                currentTargetBuffer = nil
+                currentFlowResult = nil
+                return true
             }
 
-            // Emit trailing closing hold frames if this is the final segment
-            if trailingHoldRemaining > 0, let holdIndex = plan.trailingHoldIndex {
-                let holdBuffer = try ensureBuffer(forItemIndex: holdIndex)
-                try appendExactBuffer(holdBuffer, adaptor: adaptor)
-                trailingHoldRemaining -= 1
-                continue
+            if segmentDone {
+                return true
             }
-
-            // Release references immediately on segment finish
-            currentSourceBuffer = nil
-            currentTargetBuffer = nil
-            currentFlowResult = nil
-            return true
         }
         return false
     }
