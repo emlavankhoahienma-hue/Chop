@@ -183,8 +183,11 @@ struct VideoTimelineView: View {
         ZStack {
             ChopTheme.Colors.previewCanvas
 
-            VideoPlayerSurface(player: player)
+            Color.clear
                 .aspectRatio(stageAspectRatio, contentMode: .fit)
+                .overlay {
+                    VideoPlayerSurface(player: player)
+                }
                 .clipShape(RoundedRectangle(cornerRadius: ChopTheme.Radius.sm, style: .continuous))
                 .padding(.horizontal, ChopTheme.Spacing.md)
                 .padding(.vertical, ChopTheme.Spacing.sm)
@@ -702,6 +705,10 @@ private struct VideoPlayerSurface: UIViewRepresentable {
 
     func updateUIView(_ uiView: PlayerLayerView, context: Context) {
         uiView.playerLayer.player = player
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PlayerLayerView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
     }
 
     final class PlayerLayerView: UIView {
