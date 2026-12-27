@@ -1014,7 +1014,7 @@ private final class BoundedSegmentPrefetcher: @unchecked Sendable {
                 let pair = plan.pairs[pairIndex]
                 let specs = plan.frameSpecsForPair(at: pairIndex)
                 let needsFlow = useSmoothing && flowEngine != nil && specs.contains { !$0.isExactSourceFrame }
-                let allowParallelDecode = thermalGuard.policy(for: quality).maxConcurrentDecodes >= 2
+                let allowParallelDecode = thermalGuard.policy(for: quality).decodeConcurrency >= 2
 
                 var pairDecodeMs: Double = 0
                 var pairFlowMs: Double = 0
