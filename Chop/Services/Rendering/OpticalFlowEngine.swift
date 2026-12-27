@@ -86,26 +86,43 @@ final class OpticalFlowEngine: @unchecked Sendable {
         self.gate = gate
     }
 
-    func computeFlowPairSync(
-        frameA: CVPixelBuffer,
-        frameB: CVPixelBuffer,
-        accuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy = .medium,
+    func prepareFlowInputSync(
+        from frame: CVPixelBuffer,
         maxAnalysisLongEdge: Int = OpticalFlowEngine.defaultMaxAnalysisLongEdge
-    ) throws -> OpticalFlowPairResult {
+    ) throws -> CVPixelBuffer {
         try gate.checkPermitted()
-
         return try autoreleasepool {
-            // Tier 1: fast 64x64 global scene-cut gate before invoking Vision
-            let sceneDiff = decoder.computeSceneDifference64x64Sync(frameA: frameA, frameB: frameB)
-            let srcW = CVPixelBufferGetWidth(frameA)
-            let srcH = CVPixelBufferGetHeight(frameA)
+            let srcW = CVPixelBufferGetWidth(frame)
+            let srcH = CVPixelBufferGetHeight(frame)
             let (analysisW, analysisH) = Self.analysisDimensions(
                 sourceWidth: srcW,
                 sourceHeight: srcH,
                 maxLongEdge: maxAnalysisLongEdge
             )
+            if analysisW == srcW && analysisH == srcH {
+                return frame
+            }
+            let pool = try ensureFlowInputPool(width: analysisW, height: analysisH)
+            let downscaled = try pool.dequeueBuffer()
+            decoder.downsampleForFlowSync(source: frame, into: downscaled)
+            return downscaled
+        }
+    }
 
-            if sceneDiff > Self.sceneCutL1Threshold {
+    func computeFlowPairFromDownscaledSync(
+        inputA: CVPixelBuffer,
+        inputB: CVPixelBuffer,
+        accuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy = .medium
+    ) throws -> OpticalFlowPairResult {
+        try gate.checkPermitted()
+
+        return try autoreleasepool {
+            let analysisW = CVPixelBufferGetWidth(inputA)
+            let analysisH = CVPixelBufferGetHeight(inputA)
+
+            // Fast O(1) strided scene-cut & static-frame gate on already-downscaled buffers (~0.1ms)
+            let sceneDiff = decoder.computeSceneDifferenceFastSync(frameA: inputA, frameB: inputB)
+            if sceneDiff > Self.sceneCutL1Threshold || sceneDiff < 0.0012 {
                 return OpticalFlowPairResult(
                     flow01: nil,
                     flow10: nil,
@@ -115,21 +132,6 @@ final class OpticalFlowEngine: @unchecked Sendable {
                     flowWidth: analysisW,
                     flowHeight: analysisH
                 )
-            }
-
-            let inputA: CVPixelBuffer
-            let inputB: CVPixelBuffer
-            if analysisW == srcW && analysisH == srcH {
-                inputA = frameA
-                inputB = frameB
-            } else {
-                let pool = try ensureFlowInputPool(width: analysisW, height: analysisH)
-                let downA = try pool.dequeueBuffer()
-                let downB = try pool.dequeueBuffer()
-                decoder.downsampleForFlowSync(source: frameA, into: downA)
-                decoder.downsampleForFlowSync(source: frameB, into: downB)
-                inputA = downA
-                inputB = downB
             }
 
             try gate.checkPermitted()
@@ -165,6 +167,17 @@ final class OpticalFlowEngine: @unchecked Sendable {
                 flowHeight: flowH
             )
         }
+    }
+
+    func computeFlowPairSync(
+        frameA: CVPixelBuffer,
+        frameB: CVPixelBuffer,
+        accuracy: VNGenerateOpticalFlowRequest.ComputationAccuracy = .medium,
+        maxAnalysisLongEdge: Int = OpticalFlowEngine.defaultMaxAnalysisLongEdge
+    ) throws -> OpticalFlowPairResult {
+        let inputA = try prepareFlowInputSync(from: frameA, maxAnalysisLongEdge: maxAnalysisLongEdge)
+        let inputB = try prepareFlowInputSync(from: frameB, maxAnalysisLongEdge: maxAnalysisLongEdge)
+        return try computeFlowPairFromDownscaledSync(inputA: inputA, inputB: inputB, accuracy: accuracy)
     }
 
     func warpFrameSync(
@@ -315,7 +328,7 @@ final class OpticalFlowEngine: @unchecked Sendable {
         if let existing = flowInputPool, flowPoolSize == (width, height) {
             return existing
         }
-        let pool = try PixelBufferPoolBox(width: width, height: height, pixelFormat: kCVPixelFormatType_32BGRA, capacity: 2)
+        let pool = try PixelBufferPoolBox(width: width, height: height, pixelFormat: kCVPixelFormatType_32BGRA, capacity: 4)
         flowInputPool = pool
         flowPoolSize = (width, height)
         return pool

@@ -48,13 +48,13 @@ enum SegmentedExportError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .cancelled:
-            return "Đã hủy xuất video."
+            return "Đã huỷ xuất video."
         case .pausedForBackground:
-            return "Đã tạm lưu tiến trình khi ứng dụng chuyển xuống nền."
+            return "Đã tạm lưu tiến trình khi chuyển sang nền."
         case let .writerSetupFailed(detail):
-            return "Không khởi tạo được bộ mã hóa video (\(detail))."
+            return "Không khởi tạo được bộ mã hoá video (\(detail))."
         case let .encodingFailed(detail):
-            return "Lỗi trong quá trình mã hóa khung hình (\(detail))."
+            return "Lỗi khi mã hoá khung hình (\(detail))."
         case let .stitchFailed(detail):
             return "Không thể ghép các phân đoạn video (\(detail))."
         }
@@ -67,6 +67,17 @@ private struct SegmentEncodingSpec {
     let endPairIndexExclusive: Int
     let includeTrailingHold: Bool
     let segmentURL: URL
+}
+
+private struct PreparedPairPayload {
+    let pairIndex: Int
+    let sourceIndex: Int
+    let targetIndex: Int
+    let sourceBuffer: CVPixelBuffer
+    let targetBuffer: CVPixelBuffer
+    let flowResult: OpticalFlowPairResult?
+    let decodeMs: Double
+    let flowMs: Double
 }
 
 final class SegmentedVideoExporter: @unchecked Sendable {
@@ -100,6 +111,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         items: [FrameSourceItem],
         configuration: ExportConfiguration,
         resumeCheckpoint: ExportCheckpoint? = nil,
+        recordMetrics: Bool = true,
         onProgress: @escaping @Sendable (ExportProgressUpdate) -> Void
     ) async throws -> ExportJobOutput {
         cancelLock.withLock { $0 = false }
@@ -147,6 +159,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
 
         var segmentCounter = completedSegmentNames.count
         let emaLock = OSAllocatedUnfairLock<Double?>(initialState: nil)
+        let peakMemLock = OSAllocatedUnfairLock<Double>(initialState: MemoryAndSpeedProbe.currentFootprintMB())
         let exportClock = ContinuousClock()
         let exportStartInstant = exportClock.now
         var accumulatedTimings = StageTimingBreakdown()
@@ -187,7 +200,8 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             activeDecoder.clearCaches()
         }
 
-        let sourcePoolCapacity = 3
+        // Fixed 4-buffer pool allows 2 active frames + 1 lookahead frame without exceeding ~320MB RAM
+        let sourcePoolCapacity = 4
         var sourcePool = try PixelBufferPoolBox(
             width: resolvedWidth,
             height: resolvedHeight,
@@ -274,6 +288,10 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                     outputSize: actualSize,
                     uses10BitAdaptor: actualUses10Bit,
                     onPairFinished: { [thermalGuard = self.thermalGuard] completedPairIdx, pairElapsed in
+                        let sampleMB = MemoryAndSpeedProbe.currentFootprintMB()
+                        peakMemLock.withLock { peak in
+                            if sampleMB > peak { peak = sampleMB }
+                        }
                         let currentEma: Double? = emaLock.withLock { state in
                             if completedPairIdx >= 5 {
                                 if let prev = state {
@@ -290,7 +308,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                         onProgress(ExportProgressUpdate(
                             completedPairs: completedPairIdx,
                             totalPairs: totalPairs,
-                            fractionCompleted: min(0.97, Double(completedPairIdx) / Double(max(1, totalPairs))),
+                            fractionCompleted: min(0.95, Double(completedPairIdx) / Double(max(1, totalPairs))),
                             estimatedRemainingSeconds: eta,
                             isThermalThrottling: thermalPolicy.isThrottling,
                             resumedFromPhotoIndex: resumedStartPhoto
@@ -327,7 +345,6 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                 )
                 try CheckpointStore.save(checkpoint)
 
-                // Re-verify remaining disk headroom after every 25-pair segment
                 let remainingFraction = Double(max(0, totalPairs - nextPairIndex)) / Double(max(1, totalPairs))
                 if remainingFraction > 0.05 {
                     try thermalGuard.checkDiskSpace(
@@ -369,11 +386,43 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         warpStagingBuffer = nil
         flowEngine?.flushCaches()
 
+        // Optional audio mix step (pre-renders trimmed/looped/faded M4A so video mux stays lossless passthrough)
+        var mixedAudioURL: URL?
+        if let audioConfig = configuration.audioTrack {
+            onProgress(ExportProgressUpdate(
+                completedPairs: totalPairs,
+                totalPairs: totalPairs,
+                fractionCompleted: 0.96,
+                estimatedRemainingSeconds: 1.0,
+                isThermalThrottling: false,
+                resumedFromPhotoIndex: resumedStartPhoto
+            ))
+            let audioStart = exportClock.now
+            let tempAudioURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chop_mix_\(jobID).m4a")
+            let targetDuration = CMTime(
+                value: writtenFrames * TimelinePlan.frameDurationValue,
+                timescale: TimelinePlan.timescale
+            )
+            _ = try await AudioTrackEngine.exportMixedAudio(
+                for: audioConfig,
+                targetDuration: targetDuration,
+                to: tempAudioURL
+            )
+            mixedAudioURL = tempAudioURL
+            accumulatedTimings.audioMixMs = Self.elapsedMs(from: audioStart, to: exportClock.now)
+        }
+        defer {
+            if let mixedAudioURL {
+                try? FileManager.default.removeItem(at: mixedAudioURL)
+            }
+        }
+
         onProgress(ExportProgressUpdate(
             completedPairs: totalPairs,
             totalPairs: totalPairs,
             fractionCompleted: 0.98,
-            estimatedRemainingSeconds: 1.0,
+            estimatedRemainingSeconds: 0.5,
             isThermalThrottling: thermalGuard.policy(for: configuration.quality).isThrottling,
             resumedFromPhotoIndex: resumedStartPhoto
         ))
@@ -386,6 +435,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         let stitchStart = exportClock.now
         try await stitchSegmentsPassthrough(
             segmentURLs: segmentURLs,
+            mixedAudioURL: mixedAudioURL,
             outputURL: finalURL,
             creationDate: originalCreationDate
         )
@@ -393,6 +443,29 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         accumulatedTimings.totalMs = Self.elapsedMs(from: exportStartInstant, to: exportClock.now)
 
         CheckpointStore.removeJob(jobID: jobID)
+
+        if recordMetrics {
+            #if targetEnvironment(simulator)
+            let isSim = true
+            #else
+            let isSim = false
+            #endif
+            let record = ExportTimingRecord(
+                id: UUID(),
+                date: Date(),
+                deviceModel: MemoryAndSpeedProbe.deviceModelIdentifier(),
+                isSimulator: isSim,
+                sourcePhotoCount: plan.trimmedIndices.count,
+                outputFrameCount: Int(writtenFrames),
+                outputWidth: resolvedWidth,
+                outputHeight: resolvedHeight,
+                smoothEnabled: configuration.smoothInterpolation,
+                hasAudio: configuration.audioTrack != nil,
+                stageTimings: accumulatedTimings,
+                peakMemoryMB: peakMemLock.withLock { $0 }
+            )
+            PerformanceMetricsStore.shared.record(record)
+        }
 
         onProgress(ExportProgressUpdate(
             completedPairs: totalPairs,
@@ -445,19 +518,34 @@ final class SegmentedVideoExporter: @unchecked Sendable {
         let is10Bit = uses10BitAdaptor
         let useSmoothing = configuration.smoothInterpolation && flowEngine != nil
 
-        // Bounded pull-driven queue: VideoToolbox requests media data on writerQueue without busy polling
+        // Bounded producer overlaps ImageIO decode + 1280px downscale + Vision flow while AVAssetWriter encodes
+        let prefetcher = BoundedSegmentPrefetcher(
+            spec: spec,
+            plan: plan,
+            items: items,
+            assetCache: assetCache,
+            decoder: decoder,
+            sourcePool: sourcePool,
+            flowEngine: flowEngine,
+            outputSize: outputSize,
+            aspectFill: aspectFill,
+            useSmoothing: useSmoothing,
+            quality: configuration.quality,
+            gate: self.gate,
+            thermalGuard: self.thermalGuard,
+            isCancelledCheck: { [weak self] in self?.isCancelled ?? true },
+            clock: clock
+        )
+        prefetcher.start()
+
         let result = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Int64, StageTimingBreakdown), Error>) in
             let state = SegmentPullState(
                 spec: spec,
                 plan: plan,
-                items: items,
-                assetCache: assetCache,
+                prefetcher: prefetcher,
                 decoder: decoder,
-                sourcePool: sourcePool,
                 warpStagingBuffer: warpStagingBuffer,
                 flowEngine: flowEngine,
-                outputSize: outputSize,
-                aspectFill: aspectFill,
                 is10Bit: is10Bit,
                 useSmoothing: useSmoothing,
                 quality: configuration.quality,
@@ -474,6 +562,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                     let done = try state.drainWhileReady(videoInput: videoInput, adaptor: adaptor)
                     if done {
                         state.markFinished()
+                        prefetcher.stop()
                         videoInput.markAsFinished()
                         writer.finishWriting {
                             if writer.status == .completed {
@@ -486,6 +575,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
                     }
                 } catch {
                     state.markFinished()
+                    prefetcher.stop()
                     videoInput.markAsFinished()
                     continuation.resume(throwing: error)
                 }
@@ -648,6 +738,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
 
     private func stitchSegmentsPassthrough(
         segmentURLs: [URL],
+        mixedAudioURL: URL?,
         outputURL: URL,
         creationDate: Date?
     ) async throws {
@@ -655,7 +746,7 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             throw SegmentedExportError.stitchFailed("Không có phân đoạn nào để ghép")
         }
 
-        if segmentURLs.count == 1 {
+        if segmentURLs.count == 1 && mixedAudioURL == nil {
             try FileManager.default.moveItem(at: segmentURLs[0], to: outputURL)
             return
         }
@@ -676,6 +767,26 @@ final class SegmentedVideoExporter: @unchecked Sendable {
             let timeRange = try await track.load(.timeRange)
             try compositionTrack.insertTimeRange(timeRange, of: track, at: cursor)
             cursor = CMTimeAdd(cursor, timeRange.duration)
+        }
+
+        if let audioURL = mixedAudioURL {
+            let audioAsset = AVURLAsset(url: audioURL)
+            let audioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
+            if let audioTrack = audioTracks.first,
+               let compAudioTrack = composition.addMutableTrack(
+                withMediaType: .audio,
+                preferredTrackID: kCMPersistentTrackID_Invalid
+               ) {
+                let audioRange = try await audioTrack.load(.timeRange)
+                let clampedDur = CMTimeMinimum(audioRange.duration, cursor)
+                if clampedDur > .zero {
+                    try compAudioTrack.insertTimeRange(
+                        CMTimeRange(start: audioRange.start, duration: clampedDur),
+                        of: audioTrack,
+                        at: .zero
+                    )
+                }
+            }
         }
 
         guard let exportSession = AVAssetExportSession(
@@ -709,17 +820,341 @@ final class SegmentedVideoExporter: @unchecked Sendable {
     }
 }
 
-private final class SegmentPullState: @unchecked Sendable {
+/// Bounded lookahead producer: decodes photo i+2, reuses 1280px downscaled flow buffer across pairs,
+/// and computes Vision Optical Flow concurrently while AVAssetWriter encodes pair i.
+private final class BoundedSegmentPrefetcher: @unchecked Sendable {
     private let spec: SegmentEncodingSpec
     private let plan: TimelinePlan
     private let items: [FrameSourceItem]
     private let assetCache: [String: PHAsset]
     private let decoder: ImageDownsampleDecoder
     private let sourcePool: PixelBufferPoolBox
-    private let warpStagingBuffer: CVPixelBuffer?
     private let flowEngine: OpticalFlowEngine?
     private let outputSize: CGSize
     private let aspectFill: Bool
+    private let useSmoothing: Bool
+    private let quality: ExportQuality
+    private let gate: GPUExecutionGate
+    private let thermalGuard: DiskAndThermalGuard
+    private let isCancelledCheck: () -> Bool
+    private let clock: ContinuousClock
+
+    private let producerQueue = DispatchQueue(label: "com.chopapp.exporter.prefetch", qos: .userInitiated)
+    private let stateLock = OSAllocatedUnfairLock(initialState: QueueState())
+    private let itemAvailableSem = DispatchSemaphore(value: 0)
+    // Max 1 prepared pair buffered ahead -> keeps total 4K buffers strictly bounded at <= 4
+    private let slotFreeSem = DispatchSemaphore(value: 1)
+
+    private struct QueueState {
+        var readyPairs: [PreparedPairPayload] = []
+        var trailingHoldBuffer: CVPixelBuffer?
+        var trailingHoldIndex: Int?
+        var terminalError: Error?
+        var producerFinished: Bool = false
+        var stopped: Bool = false
+    }
+
+    init(
+        spec: SegmentEncodingSpec,
+        plan: TimelinePlan,
+        items: [FrameSourceItem],
+        assetCache: [String: PHAsset],
+        decoder: ImageDownsampleDecoder,
+        sourcePool: PixelBufferPoolBox,
+        flowEngine: OpticalFlowEngine?,
+        outputSize: CGSize,
+        aspectFill: Bool,
+        useSmoothing: Bool,
+        quality: ExportQuality,
+        gate: GPUExecutionGate,
+        thermalGuard: DiskAndThermalGuard,
+        isCancelledCheck: @escaping () -> Bool,
+        clock: ContinuousClock
+    ) {
+        self.spec = spec
+        self.plan = plan
+        self.items = items
+        self.assetCache = assetCache
+        self.decoder = decoder
+        self.sourcePool = sourcePool
+        self.flowEngine = flowEngine
+        self.outputSize = outputSize
+        self.aspectFill = aspectFill
+        self.useSmoothing = useSmoothing
+        self.quality = quality
+        self.gate = gate
+        self.thermalGuard = thermalGuard
+        self.isCancelledCheck = isCancelledCheck
+        self.clock = clock
+    }
+
+    func start() {
+        producerQueue.async { [self] in
+            self.runProducerLoop()
+        }
+    }
+
+    func stop() {
+        stateLock.withLock { state in
+            state.stopped = true
+            state.readyPairs.removeAll()
+            state.trailingHoldBuffer = nil
+        }
+        slotFreeSem.signal()
+        itemAvailableSem.signal()
+    }
+
+    func nextPreparedPair() throws -> PreparedPairPayload? {
+        while true {
+            let immediate: (PreparedPairPayload?, Error?, Bool) = stateLock.withLock { state in
+                if !state.readyPairs.isEmpty {
+                    return (state.readyPairs.removeFirst(), nil, false)
+                }
+                if let err = state.terminalError {
+                    return (nil, err, true)
+                }
+                if state.producerFinished || state.stopped {
+                    return (nil, nil, true)
+                }
+                return (nil, nil, false)
+            }
+
+            if let payload = immediate.0 {
+                slotFreeSem.signal()
+                return payload
+            }
+            if let error = immediate.1 {
+                throw error
+            }
+            if immediate.2 {
+                return nil
+            }
+            itemAvailableSem.wait()
+        }
+    }
+
+    func resolveTrailingHoldBuffer(for index: Int) throws -> CVPixelBuffer {
+        if let cached = stateLock.withLock({ state -> CVPixelBuffer? in
+            state.trailingHoldIndex == index ? state.trailingHoldBuffer : nil
+        }) {
+            return cached
+        }
+        return try decodeItemSync(at: index)
+    }
+
+    private func runProducerLoop() {
+        var prevSourceIdx: Int = -1
+        var prevSourceBuf: CVPixelBuffer?
+        var prevSourceFlowBuf: CVPixelBuffer?
+        var prevTargetIdx: Int = -1
+        var prevTargetBuf: CVPixelBuffer?
+        var prevTargetFlowBuf: CVPixelBuffer?
+
+        do {
+            for pairIndex in spec.startPairIndex..<spec.endPairIndexExclusive {
+                slotFreeSem.wait()
+
+                let isStopped = stateLock.withLock { $0.stopped }
+                if isStopped || isCancelledCheck() {
+                    throw SegmentedExportError.cancelled
+                }
+                try gate.checkPermitted()
+
+                let pair = plan.pairs[pairIndex]
+                let specs = plan.frameSpecsForPair(at: pairIndex)
+                let needsFlow = useSmoothing && flowEngine != nil && specs.contains { !$0.isExactSourceFrame }
+
+                var pairDecodeMs: Double = 0
+                var pairFlowMs: Double = 0
+
+                let srcBuf: CVPixelBuffer
+                var srcFlowBuf: CVPixelBuffer?
+
+                // Reuse previous target buffer AND its already-downscaled 1280px flow buffer
+                if prevTargetIdx == pair.sourceIndex, let reused = prevTargetBuf {
+                    srcBuf = reused
+                    srcFlowBuf = prevTargetFlowBuf
+                } else if prevSourceIdx == pair.sourceIndex, let reused = prevSourceBuf {
+                    srcBuf = reused
+                    srcFlowBuf = prevSourceFlowBuf
+                } else {
+                    let t0 = clock.now
+                    srcBuf = try decodeItemSync(at: pair.sourceIndex)
+                    pairDecodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
+                    srcFlowBuf = nil
+                }
+
+                let dstBuf: CVPixelBuffer
+                var dstFlowBuf: CVPixelBuffer?
+                if prevTargetIdx == pair.targetIndex, let reused = prevTargetBuf {
+                    dstBuf = reused
+                    dstFlowBuf = prevTargetFlowBuf
+                } else if prevSourceIdx == pair.targetIndex, let reused = prevSourceBuf {
+                    dstBuf = reused
+                    dstFlowBuf = prevSourceFlowBuf
+                } else {
+                    let t0 = clock.now
+                    dstBuf = try decodeItemSync(at: pair.targetIndex)
+                    pairDecodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
+                    dstFlowBuf = nil
+                }
+
+                var flowResult: OpticalFlowPairResult?
+                if needsFlow, let engine = flowEngine {
+                    let tFlow = clock.now
+                    let downA: CVPixelBuffer
+                    if let existingA = srcFlowBuf {
+                        downA = existingA
+                    } else {
+                        downA = try engine.prepareFlowInputSync(from: srcBuf)
+                        srcFlowBuf = downA
+                    }
+                    let downB: CVPixelBuffer
+                    if let existingB = dstFlowBuf {
+                        downB = existingB
+                    } else {
+                        downB = try engine.prepareFlowInputSync(from: dstBuf)
+                        dstFlowBuf = downB
+                    }
+                    let policy = thermalGuard.policy(for: quality)
+                    flowResult = try engine.computeFlowPairFromDownscaledSync(
+                        inputA: downA,
+                        inputB: downB,
+                        accuracy: policy.flowAccuracy
+                    )
+                    pairFlowMs += SegmentedVideoExporter.elapsedMs(from: tFlow, to: clock.now)
+                }
+
+                prevSourceIdx = pair.sourceIndex
+                prevSourceBuf = srcBuf
+                prevSourceFlowBuf = srcFlowBuf
+                prevTargetIdx = pair.targetIndex
+                prevTargetBuf = dstBuf
+                prevTargetFlowBuf = dstFlowBuf
+
+                let payload = PreparedPairPayload(
+                    pairIndex: pairIndex,
+                    sourceIndex: pair.sourceIndex,
+                    targetIndex: pair.targetIndex,
+                    sourceBuffer: srcBuf,
+                    targetBuffer: dstBuf,
+                    flowResult: flowResult,
+                    decodeMs: pairDecodeMs,
+                    flowMs: pairFlowMs
+                )
+
+                stateLock.withLock { state in
+                    if !state.stopped {
+                        state.readyPairs.append(payload)
+                    }
+                }
+                itemAvailableSem.signal()
+            }
+
+            // Retain trailing hold buffer if it matches our last decoded target so we don't re-decode it
+            if spec.includeTrailingHold, let holdIdx = plan.trailingHoldIndex {
+                if holdIdx == prevTargetIdx, let reused = prevTargetBuf {
+                    stateLock.withLock { state in
+                        state.trailingHoldIndex = holdIdx
+                        state.trailingHoldBuffer = reused
+                    }
+                }
+            }
+
+            stateLock.withLock { state in
+                state.producerFinished = true
+            }
+            itemAvailableSem.signal()
+        } catch {
+            stateLock.withLock { state in
+                state.terminalError = error
+                state.producerFinished = true
+            }
+            itemAvailableSem.signal()
+        }
+    }
+
+    private func decodeItemSync(at itemIndex: Int) throws -> CVPixelBuffer {
+        let buffer = try sourcePool.dequeueBuffer()
+        let item = items[itemIndex]
+
+        if let url = item.stagedFileURL {
+            try decoder.decodeURLSync(url: url, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
+            return buffer
+        }
+
+        guard let asset = BurstLibraryService.shared.resolveAsset(for: item, assetCache: assetCache) else {
+            throw ImageDecodeError.photoAssetMissing
+        }
+
+        let editSem = DispatchSemaphore(value: 0)
+        var resolvedURL: URL?
+        let editOptions = PHContentEditingInputRequestOptions()
+        editOptions.isNetworkAccessAllowed = true
+        editOptions.canHandleAdjustmentData = { _ in true }
+        asset.requestContentEditingInput(with: editOptions) { input, _ in
+            resolvedURL = input?.fullSizeImageURL
+            editSem.signal()
+        }
+        editSem.wait()
+
+        if let url = resolvedURL {
+            try decoder.decodeURLSync(url: url, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
+            return buffer
+        }
+
+        let resources = PHAssetResource.assetResources(for: asset)
+        if let resource = resources.first(where: { $0.type == .fullSizePhoto })
+            ?? resources.first(where: { $0.type == .photo })
+            ?? resources.first(where: { $0.type == .alternatePhoto })
+            ?? resources.first {
+            let ext = (resource.originalFilename as NSString).pathExtension
+            let safeExt = ext.isEmpty ? "heic" : ext
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("chop_exp_res_\(UUID().uuidString).\(safeExt)")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            let resOptions = PHAssetResourceRequestOptions()
+            resOptions.isNetworkAccessAllowed = true
+            let resSem = DispatchSemaphore(value: 0)
+            var resError: Error?
+            PHAssetResourceManager.default().writeData(for: resource, toFile: tempURL, options: resOptions) { error in
+                resError = error
+                resSem.signal()
+            }
+            resSem.wait()
+
+            if resError == nil, FileManager.default.fileExists(atPath: tempURL.path) {
+                try decoder.decodeURLSync(url: tempURL, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
+                return buffer
+            }
+        }
+
+        var fallbackData: Data?
+        var fallbackError: Error?
+        let imgOptions = PHImageRequestOptions()
+        imgOptions.isSynchronous = true
+        imgOptions.isNetworkAccessAllowed = true
+        imgOptions.deliveryMode = .highQualityFormat
+        imgOptions.version = .current
+        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: imgOptions) { data, _, _, info in
+            fallbackData = data
+            fallbackError = info?[PHImageErrorKey] as? Error
+        }
+        if let fallbackError { throw fallbackError }
+        guard let data = fallbackData else { throw ImageDecodeError.invalidImageSource }
+        try decoder.decodeDataSync(data: data, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
+        return buffer
+    }
+}
+
+private final class SegmentPullState: @unchecked Sendable {
+    private let spec: SegmentEncodingSpec
+    private let plan: TimelinePlan
+    private let prefetcher: BoundedSegmentPrefetcher
+    private let decoder: ImageDownsampleDecoder
+    private let warpStagingBuffer: CVPixelBuffer?
+    private let flowEngine: OpticalFlowEngine?
     private let is10Bit: Bool
     private let useSmoothing: Bool
     private let quality: ExportQuality
@@ -734,11 +1169,7 @@ private final class SegmentPullState: @unchecked Sendable {
     private var currentSpecCursor: Int = 0
     private var trailingHoldRemaining: Int
 
-    private var currentSourceIndex: Int = -1
-    private var currentSourceBuffer: CVPixelBuffer?
-    private var currentTargetIndex: Int = -1
-    private var currentTargetBuffer: CVPixelBuffer?
-    private var currentFlowResult: OpticalFlowPairResult?
+    private var activePayload: PreparedPairPayload?
     private var pairStartInstant: ContinuousClock.Instant?
 
     private(set) var segmentWrittenFrames: Int64 = 0
@@ -752,14 +1183,10 @@ private final class SegmentPullState: @unchecked Sendable {
     init(
         spec: SegmentEncodingSpec,
         plan: TimelinePlan,
-        items: [FrameSourceItem],
-        assetCache: [String: PHAsset],
+        prefetcher: BoundedSegmentPrefetcher,
         decoder: ImageDownsampleDecoder,
-        sourcePool: PixelBufferPoolBox,
         warpStagingBuffer: CVPixelBuffer?,
         flowEngine: OpticalFlowEngine?,
-        outputSize: CGSize,
-        aspectFill: Bool,
         is10Bit: Bool,
         useSmoothing: Bool,
         quality: ExportQuality,
@@ -771,14 +1198,10 @@ private final class SegmentPullState: @unchecked Sendable {
     ) {
         self.spec = spec
         self.plan = plan
-        self.items = items
-        self.assetCache = assetCache
+        self.prefetcher = prefetcher
         self.decoder = decoder
-        self.sourcePool = sourcePool
         self.warpStagingBuffer = warpStagingBuffer
         self.flowEngine = flowEngine
-        self.outputSize = outputSize
-        self.aspectFill = aspectFill
         self.is10Bit = is10Bit
         self.useSmoothing = useSmoothing
         self.quality = quality
@@ -804,7 +1227,7 @@ private final class SegmentPullState: @unchecked Sendable {
 
                 if currentPairIndex < spec.endPairIndexExclusive {
                     if currentSpecCursor >= currentPairSpecs.count {
-                        try preparePair(at: currentPairIndex)
+                        try pullNextPreparedPair()
                     }
 
                     let frameSpec = currentPairSpecs[currentSpecCursor]
@@ -820,7 +1243,7 @@ private final class SegmentPullState: @unchecked Sendable {
                             elapsed = 0.1
                         }
                         currentPairIndex += 1
-                        currentFlowResult = nil
+                        activePayload = nil
                         onPairFinished(currentPairIndex, elapsed)
                     }
 
@@ -832,15 +1255,13 @@ private final class SegmentPullState: @unchecked Sendable {
                 }
 
                 if trailingHoldRemaining > 0, let holdIndex = plan.trailingHoldIndex {
-                    let holdBuffer = try ensureBuffer(forItemIndex: holdIndex)
+                    let holdBuffer = try prefetcher.resolveTrailingHoldBuffer(for: holdIndex)
                     try appendExactBuffer(holdBuffer, adaptor: adaptor)
                     trailingHoldRemaining -= 1
                     return false
                 }
 
-                currentSourceBuffer = nil
-                currentTargetBuffer = nil
-                currentFlowResult = nil
+                activePayload = nil
                 return true
             }
 
@@ -851,65 +1272,34 @@ private final class SegmentPullState: @unchecked Sendable {
         return false
     }
 
-    private func preparePair(at pairIndex: Int) throws {
-        let pair = plan.pairs[pairIndex]
+    private func pullNextPreparedPair() throws {
         pairStartInstant = clock.now
-        currentPairSpecs = plan.frameSpecsForPair(at: pairIndex)
+        guard let payload = try prefetcher.nextPreparedPair() else {
+            throw SegmentedExportError.encodingFailed("Thiếu dữ liệu khung hình giải mã trước")
+        }
+        activePayload = payload
+        timings.decodeMs += payload.decodeMs
+        timings.opticalFlowMs += payload.flowMs
+        currentPairSpecs = plan.frameSpecsForPair(at: currentPairIndex)
         currentSpecCursor = 0
-
-        // Rolling reuse: previous target becomes new source without re-decoding
-        if currentTargetIndex == pair.sourceIndex, let reused = currentTargetBuffer {
-            currentSourceIndex = pair.sourceIndex
-            currentSourceBuffer = reused
-            currentTargetIndex = -1
-            currentTargetBuffer = nil
-        } else if currentSourceIndex != pair.sourceIndex {
-            currentSourceBuffer = nil
-            currentSourceBuffer = try decodeItemSync(at: pair.sourceIndex)
-            currentSourceIndex = pair.sourceIndex
-        }
-
-        if currentTargetIndex != pair.targetIndex {
-            currentTargetBuffer = nil
-            currentTargetBuffer = try decodeItemSync(at: pair.targetIndex)
-            currentTargetIndex = pair.targetIndex
-        }
-
-        let needsInterpolatedFrames = useSmoothing && currentPairSpecs.contains { !$0.isExactSourceFrame }
-        if needsInterpolatedFrames,
-           let engine = flowEngine,
-           let srcBuf = currentSourceBuffer,
-           let dstBuf = currentTargetBuffer {
-            let policy = thermalGuard.policy(for: quality)
-            let t0 = clock.now
-            currentFlowResult = try engine.computeFlowPairSync(
-                frameA: srcBuf,
-                frameB: dstBuf,
-                accuracy: policy.flowAccuracy
-            )
-            timings.opticalFlowMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
-        } else {
-            currentFlowResult = nil
-        }
     }
 
     private func appendSingleFrame(
         frameSpec: TimelineFrameSpec,
         adaptor: AVAssetWriterInputPixelBufferAdaptor
     ) throws {
-        guard let srcBuf = currentSourceBuffer, let dstBuf = currentTargetBuffer else {
+        guard let payload = activePayload else {
             throw ImageDecodeError.pixelBufferAllocationFailed
         }
 
-        // Tier 3: k=0 (and hold frames, or when smoothing disabled) write exact source frame without resampling
-        if frameSpec.isExactSourceFrame || !useSmoothing || currentFlowResult == nil {
-            let exactBuf = (frameSpec.exactFrameIndex == currentTargetIndex) ? dstBuf : srcBuf
+        if frameSpec.isExactSourceFrame || !useSmoothing || payload.flowResult == nil {
+            let exactBuf = (frameSpec.exactFrameIndex == payload.targetIndex) ? payload.targetBuffer : payload.sourceBuffer
             try appendExactBuffer(exactBuf, adaptor: adaptor)
             return
         }
 
-        guard let flowEngine, let flowResult = currentFlowResult else {
-            let fallbackBuf = frameSpec.alpha < 0.5 ? srcBuf : dstBuf
+        guard let flowEngine, let flowResult = payload.flowResult else {
+            let fallbackBuf = frameSpec.alpha < 0.5 ? payload.sourceBuffer : payload.targetBuffer
             try appendExactBuffer(fallbackBuf, adaptor: adaptor)
             return
         }
@@ -927,8 +1317,8 @@ private final class SegmentPullState: @unchecked Sendable {
         let warpStart = clock.now
         if is10Bit, let staging = warpStagingBuffer {
             try flowEngine.warpFrameSync(
-                frameA: srcBuf,
-                frameB: dstBuf,
+                frameA: payload.sourceBuffer,
+                frameB: payload.targetBuffer,
                 flowResult: flowResult,
                 alpha: frameSpec.alpha,
                 into: staging
@@ -936,8 +1326,8 @@ private final class SegmentPullState: @unchecked Sendable {
             decoder.renderPixelBuffer(staging, to: outBuffer)
         } else {
             try flowEngine.warpFrameSync(
-                frameA: srcBuf,
-                frameB: dstBuf,
+                frameA: payload.sourceBuffer,
+                frameB: payload.targetBuffer,
                 flowResult: flowResult,
                 alpha: frameSpec.alpha,
                 into: outBuffer
@@ -984,96 +1374,5 @@ private final class SegmentPullState: @unchecked Sendable {
         }
         timings.encodeAppendMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now)
         segmentWrittenFrames += 1
-    }
-
-    private func ensureBuffer(forItemIndex itemIndex: Int) throws -> CVPixelBuffer {
-        if currentSourceIndex == itemIndex, let buf = currentSourceBuffer {
-            return buf
-        }
-        if currentTargetIndex == itemIndex, let buf = currentTargetBuffer {
-            return buf
-        }
-        let decoded = try decodeItemSync(at: itemIndex)
-        currentTargetIndex = itemIndex
-        currentTargetBuffer = decoded
-        return decoded
-    }
-
-    private func decodeItemSync(at itemIndex: Int) throws -> CVPixelBuffer {
-        let t0 = clock.now
-        defer { timings.decodeMs += SegmentedVideoExporter.elapsedMs(from: t0, to: clock.now) }
-        let buffer = try sourcePool.dequeueBuffer()
-        let item = items[itemIndex]
-
-        if let url = item.stagedFileURL {
-            try decoder.decodeURLSync(url: url, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
-            return buffer
-        }
-
-        guard let asset = BurstLibraryService.shared.resolveAsset(for: item, assetCache: assetCache) else {
-            throw ImageDecodeError.photoAssetMissing
-        }
-
-        // Layer 1: Direct file URL on writerQueue (zero full-file Data copy in RAM)
-        let editSem = DispatchSemaphore(value: 0)
-        var resolvedURL: URL?
-        let editOptions = PHContentEditingInputRequestOptions()
-        editOptions.isNetworkAccessAllowed = true
-        editOptions.canHandleAdjustmentData = { _ in true }
-        asset.requestContentEditingInput(with: editOptions) { input, _ in
-            resolvedURL = input?.fullSizeImageURL
-            editSem.signal()
-        }
-        editSem.wait()
-
-        if let url = resolvedURL {
-            try decoder.decodeURLSync(url: url, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
-            return buffer
-        }
-
-        // Layer 2: Stream PHAssetResource directly to a short-lived temp file (works on all burst sub-assets)
-        let resources = PHAssetResource.assetResources(for: asset)
-        if let resource = resources.first(where: { $0.type == .fullSizePhoto })
-            ?? resources.first(where: { $0.type == .photo })
-            ?? resources.first(where: { $0.type == .alternatePhoto })
-            ?? resources.first {
-            let ext = (resource.originalFilename as NSString).pathExtension
-            let safeExt = ext.isEmpty ? "heic" : ext
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("chop_exp_res_\(UUID().uuidString).\(safeExt)")
-            defer { try? FileManager.default.removeItem(at: tempURL) }
-
-            let resOptions = PHAssetResourceRequestOptions()
-            resOptions.isNetworkAccessAllowed = true
-            let resSem = DispatchSemaphore(value: 0)
-            var resError: Error?
-            PHAssetResourceManager.default().writeData(for: resource, toFile: tempURL, options: resOptions) { error in
-                resError = error
-                resSem.signal()
-            }
-            resSem.wait()
-
-            if resError == nil, FileManager.default.fileExists(atPath: tempURL.path) {
-                try decoder.decodeURLSync(url: tempURL, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
-                return buffer
-            }
-        }
-
-        // Layer 3: PHImageManager data fallback
-        var fallbackData: Data?
-        var fallbackError: Error?
-        let imgOptions = PHImageRequestOptions()
-        imgOptions.isSynchronous = true
-        imgOptions.isNetworkAccessAllowed = true
-        imgOptions.deliveryMode = .highQualityFormat
-        imgOptions.version = .current
-        PHImageManager.default().requestImageDataAndOrientation(for: asset, options: imgOptions) { data, _, _, info in
-            fallbackData = data
-            fallbackError = info?[PHImageErrorKey] as? Error
-        }
-        if let fallbackError { throw fallbackError }
-        guard let data = fallbackData else { throw ImageDecodeError.invalidImageSource }
-        try decoder.decodeDataSync(data: data, targetSize: outputSize, aspectFill: aspectFill, into: buffer)
-        return buffer
     }
 }

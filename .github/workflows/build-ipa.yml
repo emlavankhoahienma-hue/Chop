@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Test & Build Unsigned IPA
+    name: Test, Snapshot & Build Unsigned IPA
     runs-on: macos-15
     timeout-minutes: 45
 
@@ -26,15 +26,11 @@ jobs:
 
       - name: Select Xcode 16.4 (with fallback)
         run: |
-          echo "Installed Xcode bundles:"
-          ls -d /Applications/Xcode*.app 2>/dev/null || true
           if [ -d "/Applications/Xcode_16.4.app" ]; then
             sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
           else
             LATEST_XCODE=$(ls -d /Applications/Xcode_16*.app /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
-            if [ -n "$LATEST_XCODE" ]; then
-              sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-            fi
+            [ -n "$LATEST_XCODE" ] && sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
           fi
           xcodebuild -version
 
@@ -46,38 +42,251 @@ jobs:
           xcodegen generate
           test -d Chop.xcodeproj
 
-      - name: Run Unit Tests on available iOS Simulator
+      - name: Select modern iPhone Simulator
+        id: sim
         run: |
           SIM_INFO=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys, re
           data = json.load(sys.stdin)
           candidates = []
           for runtime, devices in data.get("devices", {}).items():
-              if "iOS" not in runtime:
-                  continue
+              if "iOS" not in runtime: continue
               m = re.search(r"iOS-(\d+)-(\d+)", runtime)
               ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
-              # Prefer iOS 18 runtime matching Xcode 16.4 SDK, then newest available
               sdk_match = 1 if ver[0] == 18 else 0
               for d in devices:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      candidates.append((sdk_match, ver, d["name"], d["udid"]))
+                  if not d.get("isAvailable"): continue
+                  name = d.get("name", "")
+                  if "iPhone" not in name: continue
+                  model_score = 10
+                  if "16 Pro" in name and "Max" not in name: model_score = 100
+                  elif "16" in name and "Max" not in name and "Plus" not in name and "e" not in name: model_score = 90
+                  elif "15 Pro" in name and "Max" not in name: model_score = 80
+                  elif "SE" in name: model_score = 1
+                  candidates.append((sdk_match, model_score, ver, name, d["udid"]))
           candidates.sort(reverse=True)
           if not candidates:
               sys.exit("No available iPhone simulator found")
-          _, ver, name, udid = candidates[0]
+          _, _, ver, name, udid = candidates[0]
           print(f"{udid}|{name}|iOS {ver[0]}.{ver[1]}")
           ')
           SIM_UDID="${SIM_INFO%%|*}"
           echo "Selected Simulator: $SIM_INFO"
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
           xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+
+      - name: Run Full Unit Tests & Per-Stage Timing Benchmark
+        run: |
+          set -o pipefail
           xcodebuild test \
             -project Chop.xcodeproj \
             -scheme Chop \
             -configuration Debug \
-            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -derivedDataPath build-sim \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee test_run.log
+          grep -E "PERF_BENCH_|BoundedMemoryExportTests before=|OpticalFlowCoordinateTests centroid" test_run.log > perf_summary.txt || true
+          cat perf_summary.txt
+
+      - name: Capture Simulator UI Snapshots (All Screens, Light/Dark & Large Text)
+        run: |
+          set -euo pipefail
+          SIM_UDID="${{ steps.sim.outputs.udid }}"
+          mkdir -p ui_snapshots/after
+
+          xcrun simctl status_bar "$SIM_UDID" override \
+            --time "9:41" \
+            --dataNetwork 5g \
+            --wifiMode active \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 \
+            --batteryState charged \
+            --batteryLevel 100 || true
+
+          APP_PATH="build-sim/Build/Products/Debug-iphonesimulator/Chop.app"
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          DATA_DIR=$(xcrun simctl get_app_container "$SIM_UDID" com.chopapp.chop data)
+          DEMO_DIR="$DATA_DIR/Documents/demo_burst"
+          mkdir -p "$DEMO_DIR"
+
+          # Generate 8 crisp outdoor burst photos
+          python3 - "$DEMO_DIR" <<'PY'
+          import math, struct, zlib, sys
+          from pathlib import Path
+          out_dir = Path(sys.argv[1])
+          W, H = 540, 720
+          for idx in range(8):
+              shift = idx * 14
+              raw = bytearray()
+              for y in range(H):
+                  raw.append(0)
+                  ny = y / H
+                  for x in range(W):
+                      nx = x / W
+                      if ny < 0.44:
+                          r = 162 + 60 * ny
+                          g = 194 + 34 * ny
+                          b = 226 - 10 * ny
+                          dx = nx - (0.72 + idx * 0.008)
+                          dy = ny - 0.18
+                          sun = math.exp(-(dx*dx + dy*dy) / 0.025)
+                          r += 55 * sun; g += 42 * sun; b += 15 * sun
+                      elif ny < 0.72:
+                          r = 148 - 22 * (ny - 0.44)
+                          g = 136 - 24 * (ny - 0.44)
+                          b = 122 - 20 * (ny - 0.44)
+                          if (int((x + shift * 0.4) / 48) % 2 == 0) and ny > 0.50 and ny < 0.64:
+                              r -= 38; g -= 34; b -= 28
+                      else:
+                          wave = math.sin((x + shift) * 0.06) * math.cos(y * 0.05) * 18
+                          r = 72 + wave * 0.7; g = 114 + wave; b = 64 + wave * 0.5
+                      cx = 0.28 + idx * 0.065
+                      cy = 0.66 + math.sin(idx * 0.7) * 0.015
+                      if (nx - cx)**2 / 0.0045 + (ny - cy)**2 / 0.018 < 1.0:
+                          r, g, b = 232, 80, 42
+                      elif (nx - cx)**2 / 0.0014 + (ny - (cy - 0.14))**2 / 0.0022 < 1.0:
+                          r, g, b = 42, 38, 36
+                      raw.extend((int(max(0, min(255, r))), int(max(0, min(255, g))), int(max(0, min(255, b)))))
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+              (out_dir / f"DEMO_{idx:03d}.png").write_bytes(png)
+          PY
+
+          # Generate 3 real .mov demo clips + real demo_audio.m4a so Timeline renders real video, filmstrips & audio
+          python3 - "$DEMO_DIR/demo_audio.wav" <<'PY'
+          import math, struct, sys
+          sr, dur = 44100, 12.0
+          n = int(sr * dur)
+          out = bytearray()
+          data_len = n * 4
+          out += b"RIFF" + struct.pack("<I", 36 + data_len) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, sr, sr*4, 4, 16) + b"data" + struct.pack("<I", data_len)
+          for i in range(n):
+              v = int(math.sin(2 * math.pi * 440.0 * i / sr) * 8000)
+              out += struct.pack("<hh", v, v)
+          open(sys.argv[1], "wb").write(out)
+          PY
+          afconvert -f m4af -d aac "$DEMO_DIR/demo_audio.wav" "$DEMO_DIR/demo_audio.m4a"
+          rm -f "$DEMO_DIR/demo_audio.wav"
+
+          swift - "$DEMO_DIR" <<'SWIFT'
+          import Foundation
+          import AVFoundation
+          import CoreGraphics
+          import CoreVideo
+          import ImageIO
+
+          let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+          let pngs = (0..<8).map { dir.appendingPathComponent(String(format: "DEMO_%03d.png", $0)) }
+          let cgImages: [CGImage] = pngs.compactMap { url in
+              guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+              return CGImageSourceCreateImageAtIndex(src, 0, nil)
+          }
+
+          func writeDemoClip(name: String, width: Int, height: Int, frameCount: Int, startOffset: Int) {
+              let outURL = dir.appendingPathComponent(name)
+              try? FileManager.default.removeItem(at: outURL)
+              guard let writer = try? AVAssetWriter(outputURL: outURL, fileType: .mov) else { return }
+              let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                  AVVideoCodecKey: AVVideoCodecType.h264,
+                  AVVideoWidthKey: width,
+                  AVVideoHeightKey: height
+              ])
+              writer.add(input)
+              let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                  assetWriterInput: input,
+                  sourcePixelBufferAttributes: [
+                      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                      kCVPixelBufferWidthKey as String: width,
+                      kCVPixelBufferHeightKey as String: height
+                  ]
+              )
+              guard writer.startWriting() else { return }
+              writer.startSession(atSourceTime: .zero)
+              guard let pool = adaptor.pixelBufferPool, !cgImages.isEmpty else { return }
+              for f in 0..<frameCount {
+                  while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+                  var raw: CVPixelBuffer?
+                  CVPixelBufferPoolCreatePixelBuffer(nil, pool, &raw)
+                  guard let buf = raw else { continue }
+                  CVPixelBufferLockBaseAddress(buf, [])
+                  if let base = CVPixelBufferGetBaseAddress(buf),
+                     let ctx = CGContext(
+                         data: base,
+                         width: width,
+                         height: height,
+                         bitsPerComponent: 8,
+                         bytesPerRow: CVPixelBufferGetBytesPerRow(buf),
+                         space: CGColorSpaceCreateDeviceRGB(),
+                         bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+                     ) {
+                      let img = cgImages[(startOffset + f / 10) % cgImages.count]
+                      ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
+                  }
+                  CVPixelBufferUnlockBaseAddress(buf, [])
+                  adaptor.append(buf, withPresentationTime: CMTime(value: CMTimeValue(f), timescale: 30))
+              }
+              input.markAsFinished()
+              let sem = DispatchSemaphore(value: 0)
+              writer.finishWriting { sem.signal() }
+              sem.wait()
+          }
+
+          writeDemoClip(name: "demo_clip_1.mov", width: 540, height: 720, frameCount: 75, startOffset: 0)
+          writeDemoClip(name: "demo_clip_2.mov", width: 540, height: 720, frameCount: 60, startOffset: 3)
+          writeDemoClip(name: "demo_clip_3.mov", width: 540, height: 720, frameCount: 75, startOffset: 5)
+          print("Generated 3 real demo .mov clips")
+          SWIFT
+
+          # Pre-warm launch
+          xcrun simctl launch "$SIM_UDID" com.chopapp.chop -UI_SNAPSHOT_SCREEN library -UI_SNAPSHOT_DIR "$DEMO_DIR" || true
+          sleep 3.0
+          xcrun simctl terminate "$SIM_UDID" com.chopapp.chop || true
+          sleep 0.5
+
+          SCREENS=(
+            "01_library_dark:library:dark:medium"
+            "02_library_light:library:light:medium"
+            "03_editor_dark:editor:dark:medium"
+            "04_editor_light:editor:light:medium"
+            "05_audio_dark:audio:dark:medium"
+            "06_timeline_dark:timeline:dark:medium"
+            "07_timeline_light:timeline:light:medium"
+            "08_format_dark:format:dark:medium"
+            "09_export_done_dark:export_done:dark:medium"
+            "10_settings_dark:settings:dark:medium"
+            "11_editor_large_text:editor:dark:extra-large"
+          )
+
+          for entry in "${SCREENS[@]}"; do
+            IFS=':' read -r NAME SCREEN THEME SIZE <<< "$entry"
+            OUT_PNG="ui_snapshots/after/${NAME}.png"
+            echo "=== Capturing $NAME ($SCREEN / $THEME / $SIZE) ==="
+            xcrun simctl ui "$SIM_UDID" appearance "$THEME" || true
+            xcrun simctl ui "$SIM_UDID" content_size "$SIZE" || true
+            xcrun simctl terminate "$SIM_UDID" com.chopapp.chop || true
+            sleep 0.4
+            xcrun simctl launch "$SIM_UDID" com.chopapp.chop \
+              -UI_SNAPSHOT_SCREEN "$SCREEN" \
+              -UI_SNAPSHOT_DIR "$DEMO_DIR" \
+              -UI_SNAPSHOT_THEME "$THEME"
+            sleep 3.5
+            xcrun simctl io "$SIM_UDID" screenshot "$OUT_PNG"
+          done
+          ls -lh ui_snapshots/after/
+
+      - name: Upload AFTER UI Snapshots & Timing Summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chop-snapshots-after
+          path: |
+            ui_snapshots/after/
+            perf_summary.txt
+          retention-days: 30
 
       - name: Build Release iphoneos (unsigned)
         run: |

@@ -11,7 +11,7 @@ on:
       screens:
         description: 'Comma-separated screen specs name:screen:theme:size'
         required: false
-        default: '01_library_dark:library:dark:medium,02_editor_dark:editor:dark:medium,03_format_dark:format:dark:medium,04_settings_dark:settings:dark:medium,05_editor_light:editor:light:medium'
+        default: '01_library_dark:library:dark:medium,02_library_light:library:light:medium,03_editor_dark:editor:dark:medium,04_editor_light:editor:light:medium,05_audio_dark:audio:dark:medium,06_timeline_dark:timeline:dark:medium,07_timeline_light:timeline:light:medium,08_format_dark:format:dark:medium,09_export_done_dark:export_done:dark:medium,10_settings_dark:settings:dark:medium,11_editor_large_text:editor:dark:extra-large'
         type: string
 
 jobs:

@@ -233,6 +233,50 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
         }
     }
 
+    /// Fast O(1) strided luma L1 difference directly on BGRA CVPixelBuffers (~0.1ms, avoids two 4K CIContext sync renders).
+    func computeSceneDifferenceFastSync(frameA: CVPixelBuffer, frameB: CVPixelBuffer) -> Float {
+        CVPixelBufferLockBaseAddress(frameA, .readOnly)
+        CVPixelBufferLockBaseAddress(frameB, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(frameA, .readOnly)
+            CVPixelBufferUnlockBaseAddress(frameB, .readOnly)
+        }
+
+        let w = min(CVPixelBufferGetWidth(frameA), CVPixelBufferGetWidth(frameB))
+        let h = min(CVPixelBufferGetHeight(frameA), CVPixelBufferGetHeight(frameB))
+        guard w > 0, h > 0,
+              let baseA = CVPixelBufferGetBaseAddress(frameA),
+              let baseB = CVPixelBufferGetBaseAddress(frameB) else {
+            return computeSceneDifference64x64Sync(frameA: frameA, frameB: frameB)
+        }
+
+        let strideA = CVPixelBufferGetBytesPerRow(frameA)
+        let strideB = CVPixelBufferGetBytesPerRow(frameB)
+        let stepX = max(1, w / 48)
+        let stepY = max(1, h / 48)
+
+        var totalDiff: Double = 0
+        var samples: Int = 0
+        var y = 0
+        while y < h {
+            let rowA = baseA.advanced(by: y * strideA).assumingMemoryBound(to: UInt8.self)
+            let rowB = baseB.advanced(by: y * strideB).assumingMemoryBound(to: UInt8.self)
+            var x = 0
+            while x < w {
+                let off = x * 4
+                // BGRA layout
+                let lumaA = 0.0722 * Double(rowA[off]) + 0.7152 * Double(rowA[off + 1]) + 0.2126 * Double(rowA[off + 2])
+                let lumaB = 0.0722 * Double(rowB[off]) + 0.7152 * Double(rowB[off + 1]) + 0.2126 * Double(rowB[off + 2])
+                totalDiff += abs(lumaA - lumaB) / 255.0
+                samples += 1
+                x += stepX
+            }
+            y += stepY
+        }
+        guard samples > 0 else { return 0 }
+        return Float(totalDiff / Double(samples))
+    }
+
     /// Computes normalized mean L1 luma difference in [0, 1] at 64x64 for Tier-1 scene-cut detection.
     func computeSceneDifference64x64Sync(frameA: CVPixelBuffer, frameB: CVPixelBuffer) -> Float {
         autoreleasepool {
@@ -372,11 +416,18 @@ final class ImageDownsampleDecoder: @unchecked Sendable {
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale).concatenating(CGAffineTransform(translationX: tx, y: ty)))
             .cropped(to: targetRect)
 
-        let background = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: targetRect)
-        let composited = transformed.composited(over: background)
+        // Skip full-frame black backdrop composite when image fills target frame (saves 1 full 4K blend pass)
+        let fillsTarget = aspectFill || (abs(scaledW - targetSize.width) < 1.5 && abs(scaledH - targetSize.height) < 1.5)
+        let finalImage: CIImage
+        if fillsTarget {
+            finalImage = transformed
+        } else {
+            let background = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: targetRect)
+            finalImage = transformed.composited(over: background)
+        }
 
         ciContext.render(
-            composited,
+            finalImage,
             to: pixelBuffer,
             bounds: targetRect,
             colorSpace: Self.displayP3ColorSpace

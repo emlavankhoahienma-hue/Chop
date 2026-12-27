@@ -26,11 +26,14 @@ struct ExportedVideoMetadata: Sendable {
     let fileSizeBytes: Int64
     let codecFourCC: String
     let colorPrimaries: String?
+    let hasAudio: Bool
+    let audioDurationSeconds: Double
 
     var formattedSummaryLine: String {
         let mb = Double(fileSizeBytes) / (1024.0 * 1024.0)
         let fpsInt = max(1, Int(nominalFrameRate.rounded()))
-        return String(format: "%d×%d • %dfps • %.1fs • %.1f MB", width, height, fpsInt, durationSeconds, mb)
+        let audioTag = hasAudio ? " · Có nhạc" : ""
+        return String(format: "%d×%d · %dfps · %.1fs · %.1f MB%@", width, height, fpsInt, durationSeconds, mb, audioTag)
     }
 }
 
@@ -86,6 +89,14 @@ enum PhotoLibrarySaver {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
 
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        let hasAudio = !audioTracks.isEmpty
+        var audioDuration: Double = 0
+        if let firstAudio = audioTracks.first,
+           let range = try? await firstAudio.load(.timeRange) {
+            audioDuration = max(0, range.duration.seconds)
+        }
+
         return ExportedVideoMetadata(
             width: Int(abs(naturalSize.width).rounded()),
             height: Int(abs(naturalSize.height).rounded()),
@@ -93,7 +104,9 @@ enum PhotoLibrarySaver {
             durationSeconds: max(0, duration.seconds),
             fileSizeBytes: fileSize,
             codecFourCC: fourCCString,
-            colorPrimaries: colorPrimaries
+            colorPrimaries: colorPrimaries,
+            hasAudio: hasAudio,
+            audioDurationSeconds: audioDuration
         )
     }
 

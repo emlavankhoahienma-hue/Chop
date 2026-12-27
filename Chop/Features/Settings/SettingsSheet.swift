@@ -9,6 +9,7 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var cacheBytes: Int64 = CheckpointStore.cacheSizeBytes()
+    @State private var timingRecords: [ExportTimingRecord] = PerformanceMetricsStore.shared.allRecords()
     @State private var isRunningBenchmark = false
     @State private var benchmarkProgress: Double = 0
     @State private var benchmarkStatus: String = ""
@@ -18,14 +19,9 @@ struct SettingsSheet: View {
     @State private var copiedFeedback = false
 
     private var cacheSizeText: String {
-        if cacheBytes <= 0 {
-            return "0 MB"
-        }
+        if cacheBytes <= 0 { return "0 MB" }
         let mb = Double(cacheBytes) / (1024.0 * 1024.0)
-        if mb < 0.1 {
-            return "< 0.1 MB"
-        }
-        return String(format: "%.1f MB", mb)
+        return mb < 0.1 ? "< 0.1 MB" : String(format: "%.1f MB", mb)
     }
 
     var body: some View {
@@ -48,71 +44,78 @@ struct SettingsSheet: View {
                     }
                     .pickerStyle(.menu)
 
-                    Toggle("Giữ ngày giờ chụp gốc cho video", isOn: $preserveOriginalDate)
+                    Toggle("Giữ ngày chụp gốc", isOn: $preserveOriginalDate)
+                        .tint(ChopTheme.Colors.accent)
                 }
 
-                Section("Bộ nhớ đệm tạm") {
+                Section("Bộ nhớ tạm") {
                     HStack {
-                        Text("Đang chiếm dụng")
+                        Text("Đang dùng")
                         Spacer()
                         Text(cacheSizeText)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(ChopTheme.Colors.secondaryInk)
                             .monospacedDigit()
                     }
 
-                    Button("Dọn ngay") {
+                    Button("Dọn") {
                         CheckpointStore.clearTemporaryMedia()
                         CheckpointStore.clearAllExportCheckpoints()
                         cacheBytes = CheckpointStore.cacheSizeBytes()
                     }
-                    .foregroundStyle(cacheBytes > 0 ? Color.primary : Color.secondary)
+                    .foregroundStyle(cacheBytes > 0 ? ChopTheme.Colors.accent : ChopTheme.Colors.secondaryInk)
                     .disabled(cacheBytes <= 0)
                 }
 
-                Section {
+                Section("Tốc độ xử lý") {
                     if isRunningBenchmark {
                         VStack(alignment: .leading, spacing: ChopTheme.Spacing.sm) {
                             HStack {
                                 Text(benchmarkStatus)
                                     .font(.footnote)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
                                 Spacer()
                                 Text("\(Int((benchmarkProgress * 100).rounded()))%")
                                     .font(.footnote.monospacedDigit())
-                                    .foregroundStyle(.primary)
                             }
                             ProgressView(value: benchmarkProgress)
                                 .tint(ChopTheme.Colors.accent)
 
-                            Button("Hủy bài đo") {
+                            Button("Huỷ") {
                                 benchmarkTask?.cancel()
                                 isRunningBenchmark = false
                             }
                             .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.top, ChopTheme.Spacing.xs)
+                            .foregroundStyle(ChopTheme.Colors.secondaryInk)
                         }
                         .padding(.vertical, ChopTheme.Spacing.xs)
                     } else {
-                        Button("Chạy bài đo 200 ảnh 48MP") {
+                        Button("Đo tốc độ 200 ảnh") {
                             startBenchmark()
                         }
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(ChopTheme.Colors.accent)
                     }
 
                     if let error = benchmarkError {
                         Text(error)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(ChopTheme.Colors.secondaryInk)
                     }
 
                     if let report = benchmarkReport {
                         benchmarkReportRows(report)
                     }
-                } header: {
-                    Text("Kiểm tra hiệu năng máy")
-                } footer: {
-                    Text("Tạo 4 mẫu ảnh 48MP Display P3 trong thư mục tạm, xuất thử chuỗi 200 ảnh sang 4K 60fps có nội suy, đo đỉnh RAM (phys_footprint) rồi tự xóa sạch.")
+
+                    NavigationLink {
+                        TimingHistoryView(records: $timingRecords)
+                    } label: {
+                        HStack {
+                            Text("Lịch sử đo trên máy")
+                            Spacer()
+                            Text("\(timingRecords.count)")
+                                .foregroundStyle(ChopTheme.Colors.secondaryInk)
+                                .monospacedDigit()
+                        }
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -120,35 +123,31 @@ struct SettingsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Xong") {
-                        dismiss()
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    Button("Xong") { dismiss() }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ChopTheme.Colors.primaryInk)
                 }
             }
             .onAppear {
                 cacheBytes = CheckpointStore.cacheSizeBytes()
+                timingRecords = PerformanceMetricsStore.shared.allRecords()
             }
             .onDisappear {
                 benchmarkTask?.cancel()
             }
         }
+        .tint(ChopTheme.Colors.primaryInk)
     }
 
     @ViewBuilder
     private func benchmarkReportRows(_ report: BenchmarkReport) -> some View {
         VStack(alignment: .leading, spacing: ChopTheme.Spacing.sm) {
-            metricRow("Thiết bị", report.deviceModel)
+            metricRow("Máy", report.deviceModel)
             metricRow("Nhiệt độ", "\(report.thermalStart) → \(report.thermalEnd)")
-            metricRow("Kích thước", "\(report.outputWidth)×\(report.outputHeight)")
-            metricRow("Tổng thời gian", String(format: "%.1f giây", report.elapsedSeconds))
-            metricRow("Tốc độ xử lý", String(format: "%.1f ms/ảnh • %.1f fps 4K", report.msPerSourcePhoto, report.outputFramesPerSecond))
-            metricRow("RAM nền", String(format: "%.1f MB", report.baselineMemoryMB))
-            metricRow("RAM đỉnh (phys_footprint)", String(format: "%.1f MB", report.peakMemoryMB))
-            metricRow("RAM sau dọn dẹp", String(format: "%.1f MB (%+.1f MB)", report.postCleanupMemoryMB, report.memoryDeltaAfterCleanupMB))
+            metricRow("Thời gian", String(format: "%.1fs (%.0f ms/ảnh)", report.elapsedSeconds, report.msPerSourcePhoto))
+            metricRow("RAM đỉnh", String(format: "%.0f MB", report.peakMemoryMB))
 
-            Button(copiedFeedback ? "Đã sao chép báo cáo" : "Sao chép văn bản báo cáo") {
+            Button(copiedFeedback ? "Đã sao chép" : "Sao chép kết quả") {
                 UIPasteboard.general.string = report.formattedSummaryText
                 copiedFeedback = true
                 Task {
@@ -157,7 +156,7 @@ struct SettingsSheet: View {
                 }
             }
             .font(.subheadline.weight(.medium))
-            .foregroundStyle(.primary)
+            .foregroundStyle(ChopTheme.Colors.accent)
             .padding(.top, ChopTheme.Spacing.xs)
         }
         .padding(.vertical, ChopTheme.Spacing.xs)
@@ -167,11 +166,11 @@ struct SettingsSheet: View {
         HStack(alignment: .firstTextBaseline) {
             Text(label)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ChopTheme.Colors.secondaryInk)
             Spacer(minLength: ChopTheme.Spacing.md)
             Text(value)
                 .font(.footnote.weight(.medium).monospacedDigit())
-                .foregroundStyle(.primary)
+                .foregroundStyle(ChopTheme.Colors.primaryInk)
                 .multilineTextAlignment(.trailing)
         }
     }
@@ -181,7 +180,7 @@ struct SettingsSheet: View {
         benchmarkError = nil
         benchmarkReport = nil
         benchmarkProgress = 0
-        benchmarkStatus = "Đang khởi tạo..."
+        benchmarkStatus = "Đang chuẩn bị..."
         isRunningBenchmark = true
 
         benchmarkTask = Task {
@@ -196,6 +195,7 @@ struct SettingsSheet: View {
                     benchmarkReport = report
                     isRunningBenchmark = false
                     cacheBytes = CheckpointStore.cacheSizeBytes()
+                    timingRecords = PerformanceMetricsStore.shared.allRecords()
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -207,6 +207,78 @@ struct SettingsSheet: View {
                     benchmarkError = error.localizedDescription
                     isRunningBenchmark = false
                     cacheBytes = CheckpointStore.cacheSizeBytes()
+                }
+            }
+        }
+    }
+}
+
+private struct TimingHistoryView: View {
+    @Binding var records: [ExportTimingRecord]
+    @State private var copiedID: UUID?
+
+    private static let dateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "vi_VN")
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
+
+    var body: some View {
+        List {
+            if records.isEmpty {
+                Text("Chưa có lần xuất nào được ghi lại.")
+                    .font(.subheadline)
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
+            } else {
+                ForEach(records) { rec in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("\(rec.sourcePhotoCount) ảnh · \(rec.outputWidth)×\(rec.outputHeight)")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                            Spacer()
+                            Text(String(format: "%.2fs", rec.stageTimings.totalMs / 1000.0))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(ChopTheme.Colors.accent)
+                        }
+
+                        Text("\(Self.dateFmt.string(from: rec.date)) · \(rec.deviceModel) · RAM \(String(format: "%.0f MB", rec.peakMemoryMB))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ChopTheme.Colors.secondaryInk)
+
+                        Text(String(
+                            format: "Giải mã %.0fms · Nội suy %.0fms · Warp %.0fms · Âm thanh %.0fms · Ghép %.0fms",
+                            rec.stageTimings.decodeMs,
+                            rec.stageTimings.opticalFlowMs,
+                            rec.stageTimings.metalWarpMs,
+                            rec.stageTimings.audioMixMs,
+                            rec.stageTimings.stitchMs
+                        ))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(ChopTheme.Colors.secondaryInk)
+
+                        Button(copiedID == rec.id ? "Đã sao chép" : "Sao chép") {
+                            UIPasteboard.general.string = rec.formattedText
+                            copiedID = rec.id
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ChopTheme.Colors.accent)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Lịch sử tốc độ")
+        .toolbar {
+            if !records.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Xoá") {
+                        PerformanceMetricsStore.shared.clear()
+                        records = []
+                    }
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
                 }
             }
         }

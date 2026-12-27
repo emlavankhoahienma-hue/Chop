@@ -164,9 +164,9 @@ enum ExportQuality: String, CaseIterable, Codable, Identifiable, Sendable {
 
     var detailSubtitle: String {
         switch self {
-        case .standard: return "1080p • 18 Mbps"
-        case .high: return "4K P3 • 50 Mbps"
-        case .maximum: return "4K 10-bit P3 • 100 Mbps"
+        case .standard: return "1080p · Nhẹ máy"
+        case .high: return "4K · Nét cao"
+        case .maximum: return "4K 10-bit · Chi tiết tối đa"
         }
     }
 
@@ -200,6 +200,7 @@ struct ExportConfiguration: Codable, Equatable, Sendable {
     var trimStartIndex: Int = 0
     var trimEndIndex: Int = 1
     var preserveOriginalCreationDate: Bool = true
+    var audioTrack: AudioTrackConfiguration? = nil
 
     func isDefault(totalCount: Int, defaultQuality: ExportQuality, defaultKeepDate: Bool) -> Bool {
         speed == .normal &&
@@ -209,7 +210,8 @@ struct ExportConfiguration: Codable, Equatable, Sendable {
         quality == defaultQuality &&
         trimStartIndex == 0 &&
         trimEndIndex == max(0, totalCount - 1) &&
-        preserveOriginalCreationDate == defaultKeepDate
+        preserveOriginalCreationDate == defaultKeepDate &&
+        audioTrack == nil
     }
 
     func estimatedFileSizeBytes(durationSeconds: Double) -> Int64 {

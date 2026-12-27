@@ -34,7 +34,7 @@ struct ChopApp: App {
                     )
                 }
             }
-            .tint(.primary)
+            .tint(ChopTheme.Colors.primaryInk)
             .preferredColorScheme(SnapshotLaunchMode.forcedColorScheme ?? appearanceMode.preferredColorScheme)
         }
     }

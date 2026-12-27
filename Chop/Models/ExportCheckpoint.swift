@@ -93,7 +93,7 @@ enum CheckpointStore {
         if let items = try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) {
             for item in items {
                 let name = item.lastPathComponent
-                if name == stagingFolderName || name == benchmarkFolderName || name.hasPrefix("chop_export_") || name.hasPrefix("chop_res_") || name.hasPrefix("chop_exp_res_") || name.hasPrefix("Chop_") {
+                if name == stagingFolderName || name == benchmarkFolderName || name == "ChopStagedAudio" || name.hasPrefix("chop_export_") || name.hasPrefix("chop_res_") || name.hasPrefix("chop_exp_res_") || name.hasPrefix("chop_vid_") || name.hasPrefix("chop_mix_") || name.hasPrefix("chop_cut_") || name.hasPrefix("Chop_") {
                     try? fm.removeItem(at: item)
                 }
             }
@@ -130,7 +130,7 @@ enum CheckpointStore {
         ) {
             for item in tempItems {
                 let name = item.lastPathComponent
-                if name.hasPrefix("chop_export_") || name.hasPrefix("chop_res_") || name.hasPrefix("chop_exp_res_") || name.hasPrefix("Chop_") || name == stagingFolderName {
+                if name.hasPrefix("chop_export_") || name.hasPrefix("chop_res_") || name.hasPrefix("chop_exp_res_") || name.hasPrefix("chop_vid_") || name.hasPrefix("chop_mix_") || name.hasPrefix("chop_cut_") || name.hasPrefix("Chop_") || name == stagingFolderName || name == "ChopStagedAudio" {
                     let values = try? item.resourceValues(forKeys: [.contentModificationDateKey])
                     let modified = values?.contentModificationDate ?? .distantPast
                     if modified < cutoff {
@@ -144,12 +144,12 @@ enum CheckpointStore {
     static func cacheSizeBytes() -> Int64 {
         let fm = FileManager.default
         var total: Int64 = 0
-        let roots = [checkpointRootDirectory, stagedPickerDirectory, benchmarkDirectory]
+        let roots = [checkpointRootDirectory, stagedPickerDirectory, benchmarkDirectory, AudioTrackEngine.audioStagingDirectory]
         for root in roots {
             total += directorySize(at: root, fm: fm)
         }
         if let tempItems = try? fm.contentsOfDirectory(at: fm.temporaryDirectory, includingPropertiesForKeys: [.fileSizeKey]) {
-            for item in tempItems where item.lastPathComponent.hasPrefix("chop_export_") || item.lastPathComponent.hasPrefix("Chop_") {
+            for item in tempItems where item.lastPathComponent.hasPrefix("chop_export_") || item.lastPathComponent.hasPrefix("chop_vid_") || item.lastPathComponent.hasPrefix("chop_cut_") || item.lastPathComponent.hasPrefix("Chop_") {
                 total += directorySize(at: item, fm: fm)
             }
         }

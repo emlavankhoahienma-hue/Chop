@@ -146,6 +146,7 @@ final class PreviewPlaybackController {
     let flowCache = PreviewFlowLRUCache(maxEntries: 6)
 
     @ObservationIgnored private let decoder = ImageDownsampleDecoder()
+    @ObservationIgnored private let audioPlayer = SyncedAudioPreviewPlayer()
     @ObservationIgnored private var flowEngine: OpticalFlowEngine?
     @ObservationIgnored private var assetCache: [String: PHAsset] = [:]
     @ObservationIgnored private let invalidIndicesLock = OSAllocatedUnfairLock(initialState: Set<Int>())
@@ -196,9 +197,11 @@ final class PreviewPlaybackController {
     func start() {
         loadFirstFrameAndWarmCache()
         loadFilmstripThumbnails()
+        audioPlayer.update(configuration: configuration.audioTrack, videoDurationSeconds: activeDurationSeconds)
     }
 
     func stop() {
+        audioPlayer.stopAndClear()
         decodeTask?.cancel()
         flowTask?.cancel()
         filmstripTask?.cancel()
@@ -207,6 +210,10 @@ final class PreviewPlaybackController {
         inFlightLock.withLock { $0.removeAll() }
         lastValidBuffer = nil
         flowEngine?.flushCaches()
+    }
+
+    func pauseAudio() {
+        audioPlayer.pause()
     }
 
     func rebuildTimeline() {
@@ -218,6 +225,7 @@ final class PreviewPlaybackController {
         if let plan = currentPlan, currentFrameIndex >= plan.totalFrameCount {
             currentFrameIndex = 0
         }
+        audioPlayer.update(configuration: configuration.audioTrack, videoDurationSeconds: activeDurationSeconds)
         prefetchLookahead(aroundPlanFrame: currentFrameIndex)
         restartBackgroundFlowPrecompute()
     }
@@ -226,6 +234,7 @@ final class PreviewPlaybackController {
         guard let plan = currentPlan, plan.totalFrameCount > 0 else { return }
         let clamped = max(0, min(1, progress))
         currentFrameIndex = Int((clamped * Double(plan.totalFrameCount - 1)).rounded())
+        audioPlayer.sync(videoTimeSeconds: currentPlaybackSeconds, isPlaying: false)
         prefetchLookahead(aroundPlanFrame: currentFrameIndex)
     }
 
@@ -249,6 +258,7 @@ final class PreviewPlaybackController {
             lastTickTime = timestamp
         }
 
+        audioPlayer.sync(videoTimeSeconds: currentPlaybackSeconds, isPlaying: isPlaying)
         let spec = plan.frameSpec(at: currentFrameIndex)
         prefetchLookahead(aroundPlanFrame: currentFrameIndex)
         return spec

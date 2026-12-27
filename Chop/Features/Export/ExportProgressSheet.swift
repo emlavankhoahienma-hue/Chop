@@ -5,6 +5,8 @@ struct ExportProgressSheet: View {
     let items: [FrameSourceItem]
     let configuration: ExportConfiguration
     let initialCheckpoint: ExportCheckpoint?
+    let previewCompletedMetadata: ExportedVideoMetadata?
+    let onOpenCutStitch: ((URL) -> Void)?
     let onAdjustAnother: () -> Void
     let onFallbackStandardQuality: () -> Void
 
@@ -40,12 +42,16 @@ struct ExportProgressSheet: View {
         items: [FrameSourceItem],
         configuration: ExportConfiguration,
         initialCheckpoint: ExportCheckpoint? = nil,
+        previewCompletedMetadata: ExportedVideoMetadata? = nil,
+        onOpenCutStitch: ((URL) -> Void)? = nil,
         onAdjustAnother: @escaping () -> Void,
         onFallbackStandardQuality: @escaping () -> Void
     ) {
         self.items = items
         self.configuration = configuration
         self.initialCheckpoint = initialCheckpoint
+        self.previewCompletedMetadata = previewCompletedMetadata
+        self.onOpenCutStitch = onOpenCutStitch
         self.onAdjustAnother = onAdjustAnother
         self.onFallbackStandardQuality = onFallbackStandardQuality
         _activeConfig = State(initialValue: configuration)
@@ -70,8 +76,8 @@ struct ExportProgressSheet: View {
                 exportingView
             case .pausedInBackground:
                 pausedView
-            case let .completed(_, metadata):
-                completedView(metadata: metadata)
+            case let .completed(videoURL, metadata):
+                completedView(videoURL: videoURL, metadata: metadata)
             case let .photoPermissionDenied(_, metadata):
                 permissionDeniedView(metadata: metadata)
             case let .insufficientDisk(message, standardMB):
@@ -95,6 +101,11 @@ struct ExportProgressSheet: View {
             }
         }
         .onAppear {
+            if let demoMeta = previewCompletedMetadata {
+                let dummy = FileManager.default.temporaryDirectory.appendingPathComponent("demo.mov")
+                phase = .completed(videoURL: dummy, metadata: demoMeta)
+                return
+            }
             registerForegroundResume()
             startExport(checkpoint: initialCheckpoint)
         }
@@ -108,22 +119,22 @@ struct ExportProgressSheet: View {
         }
     }
 
-    private func stateIconBadge(_ systemName: String) -> some View {
+    private func stateIconBadge(_ systemName: String, accented: Bool = false) -> some View {
         Image(systemName: systemName)
             .font(.system(size: 22, weight: .medium))
-            .foregroundStyle(.primary)
+            .foregroundStyle(accented ? ChopTheme.Colors.accentForeground : ChopTheme.Colors.primaryInk)
             .frame(width: 52, height: 52)
-            .background(ChopTheme.Colors.secondarySurface)
+            .background(accented ? ChopTheme.Colors.accent : ChopTheme.Colors.secondarySurface)
             .clipShape(Circle())
     }
 
     private var checkingView: some View {
         VStack(spacing: ChopTheme.Spacing.md) {
             ProgressView()
-                .tint(.primary)
-            Text("Đang chuẩn bị xuất video...")
+                .tint(ChopTheme.Colors.primaryInk)
+            Text("Đang chuẩn bị...")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ChopTheme.Colors.secondaryInk)
         }
     }
 
@@ -132,11 +143,11 @@ struct ExportProgressSheet: View {
             VStack(spacing: ChopTheme.Spacing.xs) {
                 Text("\(Int((progressFraction * 100).rounded()))%")
                     .font(.system(size: 36, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(ChopTheme.Colors.primaryInk)
 
                 Text(exportDetailLine)
                     .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
                     .multilineTextAlignment(.center)
             }
 
@@ -153,14 +164,14 @@ struct ExportProgressSheet: View {
             .padding(.top, ChopTheme.Spacing.xs)
 
             if isThermalThrottling {
-                Text("Đang tự điều tiết tốc độ để giữ máy mát")
+                Text("Đang giảm tốc độ để giữ mát máy")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
             }
 
             Spacer(minLength: ChopTheme.Spacing.sm)
 
-            Button("Hủy") {
+            Button("Huỷ") {
                 cancelExportAndDismiss()
             }
             .buttonStyle(ChopSecondaryButtonStyle())
@@ -169,11 +180,11 @@ struct ExportProgressSheet: View {
 
     private var exportDetailLine: String {
         if let resumed = resumedPhotoIndex, completedPairs <= resumed + 1 {
-            return "Đang tiếp tục từ ảnh \(resumed) / \(max(1, totalPairs))..."
+            return "Tiếp tục từ ảnh \(resumed) / \(max(1, totalPairs))"
         }
-        let base = "Đang ghép ảnh \(completedPairs) / \(max(1, totalPairs))"
+        let base = "Ảnh \(completedPairs) / \(max(1, totalPairs))"
         if let eta = etaSeconds, eta >= 1.0 {
-            return "\(base) · Còn ~\(Int(eta.rounded())) giây"
+            return "\(base) · Còn ~\(Int(eta.rounded()))s"
         }
         return base
     }
@@ -181,43 +192,62 @@ struct ExportProgressSheet: View {
     private var pausedView: some View {
         VStack(spacing: ChopTheme.Spacing.md) {
             ProgressView()
-                .tint(.primary)
-            Text("Đang tạm lưu tiến trình ở chế độ nền...")
+                .tint(ChopTheme.Colors.primaryInk)
+            Text("Đã tạm lưu tiến trình")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ChopTheme.Colors.secondaryInk)
         }
     }
 
-    private func completedView(metadata: ExportedVideoMetadata) -> some View {
+    private func completedView(videoURL: URL, metadata: ExportedVideoMetadata) -> some View {
         VStack(spacing: ChopTheme.Spacing.md) {
-            stateIconBadge("checkmark")
+            stateIconBadge("checkmark", accented: true)
 
             VStack(spacing: ChopTheme.Spacing.xs) {
-                Text("Đã lưu vào Thư viện Ảnh")
+                Text("Đã lưu vào Ảnh")
                     .font(.headline)
                 Text(metadata.formattedSummaryLine)
                     .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
             }
 
             Spacer(minLength: 4)
 
             VStack(spacing: ChopTheme.Spacing.sm) {
-                Button("Xong") {
-                    dismiss()
-                }
-                .buttonStyle(ChopPrimaryButtonStyle())
-
-                HStack(spacing: ChopTheme.Spacing.sm) {
-                    Button("Chia sẻ") {
-                        showShareSheet = true
+                if let onOpenCutStitch {
+                    Button("Cắt ghép") {
+                        onOpenCutStitch(videoURL)
                     }
-                    .buttonStyle(ChopSecondaryButtonStyle())
+                    .buttonStyle(ChopPrimaryButtonStyle())
 
-                    Button("Chỉnh bản khác") {
-                        onAdjustAnother()
+                    HStack(spacing: ChopTheme.Spacing.sm) {
+                        Button("Chia sẻ") {
+                            showShareSheet = true
+                        }
+                        .buttonStyle(ChopSecondaryButtonStyle())
+
+                        Button("Xong") {
+                            dismiss()
+                        }
+                        .buttonStyle(ChopSecondaryButtonStyle())
                     }
-                    .buttonStyle(ChopSecondaryButtonStyle())
+                } else {
+                    Button("Xong") {
+                        dismiss()
+                    }
+                    .buttonStyle(ChopPrimaryButtonStyle())
+
+                    HStack(spacing: ChopTheme.Spacing.sm) {
+                        Button("Chia sẻ") {
+                            showShareSheet = true
+                        }
+                        .buttonStyle(ChopSecondaryButtonStyle())
+
+                        Button("Chỉnh tiếp") {
+                            onAdjustAnother()
+                        }
+                        .buttonStyle(ChopSecondaryButtonStyle())
+                    }
                 }
             }
         }
@@ -228,23 +258,22 @@ struct ExportProgressSheet: View {
             stateIconBadge("folder")
 
             VStack(spacing: ChopTheme.Spacing.xs) {
-                Text("Chưa có quyền lưu thẳng vào Ảnh")
+                Text("Chưa có quyền lưu Ảnh")
                     .font(.headline)
-                Text("Video đã xuất xong (\(metadata.formattedSummaryLine)). Bạn có thể lưu vào Tệp hoặc chia sẻ ngay.")
+                Text(metadata.formattedSummaryLine)
                     .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
             }
 
             Spacer(minLength: 4)
 
             VStack(spacing: ChopTheme.Spacing.sm) {
-                Button("Lưu vào Tệp / Chia sẻ") {
+                Button("Lưu vào Tệp") {
                     showShareSheet = true
                 }
                 .buttonStyle(ChopPrimaryButtonStyle())
 
-                Button("Mở Cài đặt quyền") {
+                Button("Cài đặt quyền") {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
@@ -259,11 +288,11 @@ struct ExportProgressSheet: View {
             stateIconBadge("externaldrive")
 
             VStack(spacing: ChopTheme.Spacing.xs) {
-                Text("Không đủ dung lượng trống")
+                Text("Không đủ bộ nhớ")
                     .font(.headline)
                 Text(message)
                     .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
                     .multilineTextAlignment(.center)
             }
 
@@ -271,7 +300,7 @@ struct ExportProgressSheet: View {
 
             VStack(spacing: ChopTheme.Spacing.sm) {
                 if activeConfig.quality != .standard {
-                    Button("Xuất bản Chuẩn 1080p (~\(standardMB) MB)") {
+                    Button("Xuất 1080p (~\(standardMB) MB)") {
                         activeConfig.quality = .standard
                         onFallbackStandardQuality()
                         startExport(checkpoint: nil)
@@ -292,11 +321,11 @@ struct ExportProgressSheet: View {
             stateIconBadge("exclamationmark.triangle")
 
             VStack(spacing: ChopTheme.Spacing.xs) {
-                Text("Không thể xuất video")
+                Text("Không xuất được video")
                     .font(.headline)
                 Text(message)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ChopTheme.Colors.secondaryInk)
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
             }

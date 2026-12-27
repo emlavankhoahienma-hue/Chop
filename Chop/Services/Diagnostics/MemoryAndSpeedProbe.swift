@@ -19,6 +19,7 @@ struct BenchmarkReport: Sendable {
     let postCleanupMemoryMB: Double
     let outputWidth: Int
     let outputHeight: Int
+    let stageTimings: StageTimingBreakdown
 
     var memoryDeltaAfterCleanupMB: Double {
         postCleanupMemoryMB - baselineMemoryMB
@@ -26,15 +27,13 @@ struct BenchmarkReport: Sendable {
 
     var formattedSummaryText: String {
         """
-        Báo cáo hiệu năng Chớp (200 ảnh 48MP → 4K 60fps)
+        Báo cáo tốc độ Chớp (200 ảnh 48MP → 4K 60fps)
         Thiết bị: \(deviceModel)
         Nhiệt độ: \(thermalStart) → \(thermalEnd)
-        Kích thước xuất: \(outputWidth)×\(outputHeight) (\(outputFrameCount) khung)
-        Thời gian xuất: \(String(format: "%.1f giây", elapsedSeconds))
-        Tốc độ: \(String(format: "%.1f ms/ảnh gốc • %.1f khung 4K/giây", msPerSourcePhoto, outputFramesPerSecond))
-        RAM nền: \(String(format: "%.1f MB", baselineMemoryMB))
-        RAM đỉnh (phys_footprint): \(String(format: "%.1f MB", peakMemoryMB))
-        RAM sau dọn dẹp: \(String(format: "%.1f MB (%+.1f MB)", postCleanupMemoryMB, memoryDeltaAfterCleanupMB))
+        Kích thước: \(outputWidth)×\(outputHeight) (\(outputFrameCount) khung)
+        Tổng thời gian: \(String(format: "%.1f giây", elapsedSeconds)) (\(String(format: "%.1f ms/ảnh · %.1f khung 4K/s", msPerSourcePhoto, outputFramesPerSecond)))
+        Chi tiết: Giải mã \(String(format: "%.0f ms", stageTimings.decodeMs)) · Nội suy \(String(format: "%.0f ms", stageTimings.opticalFlowMs)) · Warp \(String(format: "%.0f ms", stageTimings.metalWarpMs)) · Ghép \(String(format: "%.0f ms", stageTimings.stitchMs))
+        RAM nền: \(String(format: "%.1f MB", baselineMemoryMB)) · RAM đỉnh: \(String(format: "%.1f MB", peakMemoryMB)) · Sau dọn: \(String(format: "%.1f MB (%+.1f MB)", postCleanupMemoryMB, memoryDeltaAfterCleanupMB))
         """
     }
 }
@@ -305,7 +304,8 @@ enum MemoryAndSpeedProbe {
             peakMemoryMB: peakBox.peakMB(),
             postCleanupMemoryMB: postCleanupMB,
             outputWidth: output.outputWidth,
-            outputHeight: output.outputHeight
+            outputHeight: output.outputHeight,
+            stageTimings: output.stageTimings
         )
     }
 }
