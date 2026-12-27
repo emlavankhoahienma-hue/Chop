@@ -81,7 +81,30 @@ kernel void bidirectionalWarp(
     float2 vBest = chooseA ? vA : vB;
     float4 col0 = chooseA ? c0A : c0B;
     float4 col1 = chooseA ? c1A : c1B;
-    float errBest720 = (chooseA ? errA_px : errB_px) * u.refScale720;
+    float errBestPx = chooseA ? errA_px : errB_px;
+    float photoBest = chooseA ? photoA : photoB;
+
+    // One-step midpoint refinement using flow sampled at warped endpoints
+    float2 vRef = chooseA
+        ? 0.5f * (f01_at_u0A - f10_at_u1A)
+        : 0.5f * (f01_at_u0B - f10_at_u1B);
+    float2 u0R = clamp(uv - alpha * vRef, float2(0.0f), float2(1.0f));
+    float2 u1R = clamp(uv + (1.0f - alpha) * vRef, float2(0.0f), float2(1.0f));
+    float2 f01_R = sampleNormalizedFlow(flow01, linSampler, u0R, invFlowSize, u.flowYSign);
+    float2 f10_R = sampleNormalizedFlow(flow10, linSampler, u1R, invFlowSize, u.flowYSign);
+    float errR_px = length((f01_R + f10_R) * flowSize);
+    float4 c0R = frameA.sample(linSampler, u0R);
+    float4 c1R = frameB.sample(linSampler, u1R);
+    float photoR = length(c0R.rgb - c1R.rgb);
+
+    if ((errR_px + photoR * 12.0f) < (errBestPx + photoBest * 12.0f)) {
+        vBest = vRef;
+        col0 = c0R;
+        col1 = c1R;
+        errBestPx = errR_px;
+    }
+
+    float errBest720 = errBestPx * u.refScale720;
 
     // One-sided occlusion check in source/target native domains
     float2 backFromA = sampleNormalizedFlow(flow10, linSampler, clamp(uv + vA, float2(0.0f), float2(1.0f)), invFlowSize, u.flowYSign);

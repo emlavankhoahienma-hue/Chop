@@ -673,7 +673,7 @@ struct MetalPreviewView: UIViewRepresentable {
                 let flowW = CVPixelBufferGetWidth(f01)
                 let flowH = CVPixelBufferGetHeight(f01)
                 let diagonal = sqrt(Float(flowW * flowW + flowH * flowH))
-                let refScale720 = 1280.0 / Float(max(1, max(flowW, flowH)))
+                let refScale720 = min(1.0, 1280.0 / Float(max(1, max(flowW, flowH))))
                 var warpUniforms = FlowWarpUniforms(
                     alpha: spec.alpha,
                     flowWidth: Float(flowW),

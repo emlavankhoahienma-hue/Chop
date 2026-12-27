@@ -208,7 +208,7 @@ final class OpticalFlowEngine: @unchecked Sendable {
             }
 
             let diagonal = sqrt(Float(flowW * flowW + flowH * flowH))
-            let refScale720 = 1280.0 / Float(max(1, max(flowW, flowH)))
+            let refScale720 = min(1.0, 1280.0 / Float(max(1, max(flowW, flowH))))
 
             var uniforms = FlowWarpUniforms(
                 alpha: alpha,
